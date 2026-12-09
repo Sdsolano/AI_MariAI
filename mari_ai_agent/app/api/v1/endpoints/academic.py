@@ -10,6 +10,7 @@ from app.schemas.academic_schemas import (
 )
 from app.utils.exceptions import StudentNotFoundError, DataValidationError
 import logging
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 

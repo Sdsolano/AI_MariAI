@@ -29,7 +29,7 @@ model_manager = ml_manager
 rag_service = RAGService()
 
 # OpenAI Configuration
-client = OpenAI(api_key=os.environ["API_KEY"] )
+client = OpenAI(api_key=(os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or "") )
 
 async def get_student_id_from_user_id(user_id: str, db_url: str) -> Optional[int]:
     """

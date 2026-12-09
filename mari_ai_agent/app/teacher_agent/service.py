@@ -1,0 +1,1522 @@
+"""Lógica del agente docente nuevo (Mi día, flujo guiado, borradores,
+evidencias, agenda/familias y POA)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy.orm import Session
+
+from app.copilot import agent as copilot_agent
+from app.copilot import repo as copilot_repo
+from app.teacher_agent.db import session as ta_session
+from app.teacher_agent.verification import verify_draft as verify_draft_engine
+from app.teacher_agent.models import (
+    TaAgreement,
+    TaAppointment,
+    TaDocumentDelivery,
+    TaDraft,
+    TaEvidence,
+    TaIdempotency,
+    TaMessage,
+    TaPlan,
+    TaPoaTask,
+    TaSession,
+    TaTask,
+)
+
+logger = logging.getLogger(__name__)
+
+TASK_STATUSES = {
+    "sugerida", "en_preparacion", "en_revision", "aprobada",
+    "ejecutada", "cerrada", "descartada", "escalada",
+}
+TASK_ACTIONS = {"hacer_ahora", "recordarme", "ya_lo_resolvi", "no_corresponde", "por_que"}
+EVIDENCE_STATUSES = {"sugerida", "vinculada", "por_revisar", "validada", "devuelta"}
+
+
+def _now() -> datetime:
+    return datetime.utcnow()
+
+
+def _sig(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _idem_get(db: Session, scope: str, key: Optional[str]) -> Optional[TaIdempotency]:
+    if not key:
+        return None
+    return (
+        db.query(TaIdempotency)
+        .filter(TaIdempotency.scope == scope, TaIdempotency.idem_key == key)
+        .first()
+    )
+
+
+def _idem_put(db: Session, scope: str, key: Optional[str], result: dict) -> None:
+    if not key or _idem_get(db, scope, key):
+        return
+    db.add(TaIdempotency(scope=scope, idem_key=key, result=result))
+
+
+# ============================ sesión ============================
+
+def create_session(
+    db: Session, *, iddocente: int, institution_id: str, context: Dict[str, Any]
+) -> Dict[str, Any]:
+    row = TaSession(
+        institution_id=institution_id,
+        iddocente=iddocente,
+        context=context or {},
+        state={"flow": None, "step": 0},
+    )
+    db.add(row)
+    db.flush()
+    return {"id": row.id, "context": row.context, "state": row.state}
+
+
+def get_session(db: Session, session_id: int, institution_id: str) -> TaSession:
+    row = db.get(TaSession, session_id)
+    if row is None or row.institution_id != institution_id:
+        raise ValueError("Sesión no encontrada")
+    return row
+
+
+def _add_message(
+    db: Session, session_id: int, role: str, content: str,
+    options: Optional[List[Dict[str, Any]]] = None,
+    evidence: Optional[Dict[str, Any]] = None,
+) -> TaMessage:
+    row = TaMessage(
+        session_id=session_id, role=role, content=content,
+        options=options or [], evidence=evidence or {},
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+# ============================ Mi día ============================
+
+def _task_out(row: TaTask) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "type": row.task_type,
+        "title": row.title,
+        "reason": row.reason,
+        "status": row.status,
+        "priority": row.priority,
+        "due_date": row.due_date.isoformat() if row.due_date else None,
+        "impact": row.impact,
+        "source": {"type": row.source_type, "ref": row.source_ref},
+        "evidence": row.evidence,
+        "steps": row.steps,
+        "result": row.result,
+        "remind_at": row.remind_at.isoformat() if row.remind_at else None,
+        "resolution_note": row.resolution_note,
+        "actions": ["hacer_ahora", "recordarme", "ya_lo_resolvi", "no_corresponde", "por_que"],
+    }
+
+
+def _upsert_task(
+    db: Session, *, institution_id: str, iddocente: int, **fields: Any
+) -> TaTask:
+    dedup = fields["dedup_key"]
+    existing = (
+        db.query(TaTask)
+        .filter(
+            TaTask.institution_id == institution_id,
+            TaTask.iddocente == iddocente,
+            TaTask.dedup_key == dedup,
+        )
+        .first()
+    )
+    evidence = fields.get("evidence") or {}
+    new_sig = _sig(evidence)
+    if existing is None:
+        fields["evidence"] = {**evidence, "_sig": new_sig}
+        row = TaTask(institution_id=institution_id, iddocente=iddocente, **fields)
+        db.add(row)
+        db.flush()
+        return row
+    old_sig = (existing.evidence or {}).get("_sig")
+    existing.title = fields.get("title", existing.title)
+    existing.reason = fields.get("reason", existing.reason)
+    existing.priority = fields.get("priority", existing.priority)
+    existing.due_date = fields.get("due_date", existing.due_date)
+    existing.evidence = {**evidence, "_sig": new_sig}
+    existing.steps = fields.get("steps", existing.steps)
+    existing.source_ref = fields.get("source_ref", existing.source_ref)
+    if old_sig != new_sig and existing.status in {"cerrada", "descartada"}:
+        existing.status = "sugerida"
+    db.flush()
+    return existing
+
+
+def _task_from_alert(
+    db: Session, *, institution_id: str, iddocente: int, period_id: Optional[int],
+    alert: Dict[str, Any],
+) -> TaTask:
+    due = None
+    if alert.get("deadline"):
+        try:
+            due = datetime.fromisoformat(str(alert["deadline"])).date()
+        except ValueError:
+            due = None
+    return _upsert_task(
+        db,
+        institution_id=institution_id,
+        iddocente=iddocente,
+        task_type=str(alert.get("kind") or "alerta"),
+        title=str(alert.get("title") or "Alerta"),
+        reason=str(alert.get("reason") or ""),
+        status="sugerida",
+        priority=int(alert.get("priority") or 50),
+        due_date=due,
+        impact="pedagogico",
+        source_type=str(alert.get("source") or "regla"),
+        source_ref=str(alert.get("source_version") or ""),
+        evidence=alert.get("evidence") or {},
+        steps=[],
+        result={},
+        dedup_key=f"alert:{alert.get('kind')}:{period_id or 'all'}",
+    )
+
+
+def _permanent_cards(
+    ctx: Dict[str, Any], *, iddocente: int, poa_pending: int, appointments_pending: int,
+    evidence_pending: int,
+) -> List[Dict[str, Any]]:
+    at_risk = (ctx.get("ultimo_periodo_vigente") or {}).get("at_risk") or {}
+    low = (ctx.get("ultimo_periodo_vigente") or {}).get("low_notes") or {}
+    pending = (ctx.get("ultimo_periodo_vigente") or {}).get("pending") or {}
+    includes = []
+    includes.append({
+        "id": "preparar_clase",
+        "title": "Preparar mi próxima clase",
+        "detail": "Contexto, secuencia, guía y rúbrica.",
+        "action": "iniciar_flujo",
+        "prompt": "Ayúdame a preparar mi clase",
+    })
+    includes.append({
+        "id": "acompanar_grupo",
+        "title": "Acompañar a mi grupo",
+        "detail": (
+            f"{at_risk.get('count', 0)} en riesgo · "
+            f"{low.get('estudiantes_con_nota_baja', 0)} con notas bajas · "
+            f"{pending.get('count', 0)} registros pendientes"
+        ),
+        "action": "ver_estudiantes",
+        "prompt": "¿Qué estudiantes necesitan atención?",
+    })
+    includes.append({
+        "id": "compromisos",
+        "title": "Organizar mis compromisos",
+        "detail": f"{poa_pending} del POA · {appointments_pending} citas por confirmar",
+        "action": "ver_poa",
+        "prompt": "Muéstrame mis compromisos del POA",
+    })
+    includes.append({
+        "id": "evaluacion",
+        "title": "Preparar mi evaluación",
+        "detail": f"{evidence_pending} evidencias por revisar",
+        "action": "ver_evidencias",
+        "prompt": "Muéstrame mi carpeta de evidencias",
+    })
+    return includes
+
+
+def build_day(
+    db: Session, *, iddocente: int, institution_id: str, db_url: str,
+    period_id: Optional[int] = None, now: Optional[date] = None,
+) -> Dict[str, Any]:
+    today = now or datetime.utcnow().date()
+    ctx = copilot_agent.build_context(
+        db, iddocente=iddocente, institution_id=institution_id,
+        period_id=period_id, refresh_recommendations=True,
+    )
+    pid = (ctx.get("periodo") or {}).get("id") or period_id
+    for alert in (ctx.get("alertas") or {}).get("items") or []:
+        _task_from_alert(
+            db, institution_id=institution_id, iddocente=iddocente,
+            period_id=pid, alert=alert,
+        )
+
+    # POA tasks as priorities
+    poa_rows = (
+        db.query(TaPoaTask)
+        .filter(
+            TaPoaTask.institution_id == institution_id,
+            TaPoaTask.iddocente == iddocente,
+            TaPoaTask.status.notin_(["cerrada"]),
+        )
+        .all()
+    )
+    for poa in poa_rows:
+        _upsert_task(
+            db,
+            institution_id=institution_id,
+            iddocente=iddocente,
+            task_type="poa",
+            title=poa.title,
+            reason=poa.goal,
+            status="sugerida" if poa.status == "pendiente" else "en_preparacion",
+            priority=70 if poa.due_date and poa.due_date <= today + timedelta(days=3) else 55,
+            due_date=poa.due_date,
+            impact="administrativo",
+            source_type="poa",
+            source_ref=f"POA-{poa.id}",
+            evidence={"goal": poa.goal, "steps": poa.steps},
+            steps=poa.steps or [],
+            result={},
+            dedup_key=f"poa:{poa.id}",
+        )
+
+    # Keep only active tasks
+    tasks = (
+        db.query(TaTask)
+        .filter(
+            TaTask.institution_id == institution_id,
+            TaTask.iddocente == iddocente,
+            TaTask.status.notin_(["cerrada", "descartada"]),
+        )
+        .all()
+    )
+    def sort_key(t: TaTask):
+        due = t.due_date or date.max
+        return (due, -int(t.priority))
+    tasks.sort(key=sort_key)
+    priorities = [_task_out(t) for t in tasks[:3]]
+
+    appointments_pending = (
+        db.query(TaAppointment)
+        .filter(
+            TaAppointment.institution_id == institution_id,
+            TaAppointment.iddocente == iddocente,
+            TaAppointment.status.in_(["borrador", "propuesta"]),
+        )
+        .count()
+    )
+    evidence_pending = (
+        db.query(TaEvidence)
+        .filter(
+            TaEvidence.institution_id == institution_id,
+            TaEvidence.iddocente == iddocente,
+            TaEvidence.status.in_(["sugerida", "vinculada", "por_revisar"]),
+        )
+        .count()
+    )
+    poa_pending = (
+        db.query(TaPoaTask)
+        .filter(
+            TaPoaTask.institution_id == institution_id,
+            TaPoaTask.iddocente == iddocente,
+            TaPoaTask.status.notin_(["cerrada", "al_dia"]),
+        )
+        .count()
+    )
+
+    subjects = copilot_repo.teacher_subjects(db, iddocente)
+    cargas = []
+    seen_loads = set()
+    for subject in subjects:
+        asignatura = str(subject.get("asignatura") or "").strip()
+        grado = str(subject.get("grado") or "").strip()
+        grupo = str(subject.get("grupo") or "").strip()
+        curso = f"{grado} {grupo}".strip()
+        key = (asignatura.lower(), curso.lower())
+        if not asignatura or key in seen_loads:
+            continue
+        seen_loads.add(key)
+        cargas.append(
+            {
+                "id_grado_asignatura": subject.get("id_grado_asignatura"),
+                "asignatura": asignatura,
+                "grado": grado,
+                "grupo": grupo,
+                "curso": curso,
+                "label": f"{asignatura} · {curso}",
+            }
+        )
+
+    return {
+        "date": today.isoformat(),
+        "context": {
+            "periodo": ctx.get("periodo"),
+            "asignaturas": ctx.get("asignaturas") or [],
+            "grupos": ctx.get("grupos") or [],
+            "cargas": cargas,
+            "limites": (ctx.get("institucion") or {}).get("limites") or [],
+        },
+        "priorities": priorities,
+        "cards": _permanent_cards(
+            ctx, iddocente=iddocente, poa_pending=poa_pending,
+            appointments_pending=appointments_pending,
+            evidence_pending=evidence_pending,
+        ),
+        "counts": {
+            "priorities": len(priorities),
+            "poa_pendientes": poa_pending,
+            "citas_por_confirmar": appointments_pending,
+            "evidencias_por_revisar": evidence_pending,
+        },
+    }
+
+
+def task_action(
+    db: Session, *, task: TaTask, action: str, actor: str, note: Optional[str] = None,
+) -> Dict[str, Any]:
+    action = (action or "").strip().lower()
+    if action not in TASK_ACTIONS:
+        raise ValueError(f"Acción inválida. Usa: {sorted(TASK_ACTIONS)}")
+    if action == "por_que":
+        return {
+            "task": _task_out(task),
+            "why": {
+                "source": {"type": task.source_type, "ref": task.source_ref},
+                "evidence": task.evidence,
+                "created_at": task.created_at.isoformat() if task.created_at else None,
+                "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+                "actor": actor,
+            },
+        }
+    if action == "hacer_ahora":
+        task.status = "en_preparacion"
+        db.flush()
+        return {
+            "task": _task_out(task),
+            "next": {"flow": "prepare_class", "prompt": "Ayúdame a preparar mi clase"},
+        }
+    if action == "recordarme":
+        task.remind_at = _now() + timedelta(days=1)
+        db.flush()
+        return {"task": _task_out(task), "remind_at": task.remind_at.isoformat()}
+    if action in {"ya_lo_resolvi", "no_corresponde"}:
+        if not (note or "").strip():
+            raise ValueError("Esta acción requiere un motivo o evidencia.")
+        task.status = "cerrada" if action == "ya_lo_resolvi" else "descartada"
+        task.resolution_note = note
+        db.flush()
+        return {"task": _task_out(task)}
+    return {"task": _task_out(task)}
+
+
+# ============================ flujo guiado ============================
+
+GUIDED_STEPS: Dict[int, Dict[str, Any]] = {
+    1: {
+        "key": "contexto",
+        "question": (
+            "Revisa el contexto de la clase: curso o grupo, área, tema y duración. "
+            "Si algo no cuadra, cámbialo antes de continuar."
+        ),
+        "options": [
+            {"id": "confirmar", "label": "Confirmar y continuar"},
+        ],
+        "editable_context": True,
+    },
+    2: {
+        "key": "proposito",
+        "question": "¿Qué propósito observable quieres lograr?",
+        "options": [
+            {"id": "comprender", "label": "Comprender y explicar"},
+            {"id": "resolver", "label": "Resolver problemas"},
+            {"id": "aplicar", "label": "Aplicar en contexto"},
+        ],
+    },
+    3: {
+        "key": "secuencia",
+        "question": "¿Cómo quieres organizar la práctica?",
+        "options": [
+            {"id": "practica_guiada", "label": "Más práctica guiada"},
+            {"id": "ejemplos", "label": "Más ejemplos resueltos"},
+            {"id": "aplicacion", "label": "Más aplicación"},
+        ],
+    },
+    4: {
+        "key": "apoyos",
+        "question": "¿Qué apoyos necesita el grupo?",
+        "options": [
+            {"id": "visual", "label": "Apoyo visual"},
+            {"id": "lectura", "label": "Lectura accesible"},
+            {"id": "reto", "label": "Reto adicional"},
+        ],
+    },
+    5: {
+        "key": "evaluacion",
+        "question": "¿Con qué instrumento vas a evaluar?",
+        "options": [
+            {"id": "rubrica", "label": "Rúbrica"},
+            {"id": "lista", "label": "Lista de cotejo"},
+        ],
+    },
+}
+
+
+def _normalize_class_context(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    data = dict(raw or {})
+    duracion = data.get("duracion_min") or data.get("duracion") or 90
+    try:
+        duracion = max(15, min(240, int(duracion)))
+    except (TypeError, ValueError):
+        duracion = 90
+    curso = (data.get("curso") or data.get("grado") or "").strip() or "mi grupo"
+    area = (data.get("area") or data.get("asignatura") or "").strip() or ""
+    tema = (
+        (data.get("tema") or data.get("tema_priorizado") or "").strip()
+        or "la próxima clase"
+    )
+    out = {
+        "curso": curso,
+        "area": area,
+        "tema": tema,
+        "duracion_min": duracion,
+        "task_id": data.get("task_id"),
+        # Alineados con los campos editables; evita valores viejos de grado/asignatura.
+        "grado": curso,
+        "asignatura": area,
+    }
+    if data.get("period_id") is not None:
+        out["period_id"] = data.get("period_id")
+    if data.get("id_grado_asignatura") is not None:
+        out["id_grado_asignatura"] = data.get("id_grado_asignatura")
+    return out
+
+
+def _context_summary(context: Dict[str, Any]) -> str:
+    ctx = _normalize_class_context(context)
+    area = ctx["area"] or "área por definir"
+    return (
+        f"{ctx['curso']} · {area} · {ctx['tema']} · {ctx['duracion_min']} min"
+    )
+
+
+def _guided_question(step: int, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    spec = GUIDED_STEPS.get(step) or {}
+    ctx = _normalize_class_context(context)
+    out = {
+        "step": step,
+        "question": spec.get("question", ""),
+        "options": list(spec.get("options") or []),
+        "one_question_at_a_time": True,
+        "editable_context": bool(spec.get("editable_context")),
+        "context": ctx,
+        "context_summary": _context_summary(ctx),
+    }
+    return out
+
+
+def start_prepare_class(
+    db: Session, *, iddocente: int, institution_id: str, context: Dict[str, Any],
+) -> Dict[str, Any]:
+    normalized = _normalize_class_context(context)
+    # Conserva period_id si viene del día del docente.
+    if context and context.get("period_id") is not None:
+        normalized["period_id"] = context.get("period_id")
+    session = TaSession(
+        institution_id=institution_id,
+        iddocente=iddocente,
+        context=normalized,
+        state={"flow": "prepare_class", "step": 1, "answers": dict(normalized)},
+    )
+    db.add(session)
+    db.flush()
+    q = _guided_question(1, normalized)
+    _add_message(
+        db, session.id, "assistant",
+        f"{q['question']}\n\nPropuesta actual: {q['context_summary']}",
+        q["options"],
+    )
+    return {
+        "session_id": session.id,
+        "flow": "prepare_class",
+        "context": normalized,
+        "context_summary": q["context_summary"],
+        "step": q,
+    }
+
+
+def answer_guided(
+    db: Session, *, session: TaSession, answer: str, option_id: Optional[str],
+    note: Optional[str], idempotency_key: Optional[str],
+    context_update: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    state = dict(session.state or {})
+    if state.get("flow") != "prepare_class":
+        raise ValueError("La sesión no tiene un flujo de preparación activo.")
+    step = int(state.get("step") or 1)
+    answers = dict(state.get("answers") or {})
+    spec = GUIDED_STEPS.get(step) or {}
+    key = spec.get("key")
+    if key:
+        answers[key] = option_id or answer
+    if note:
+        answers.setdefault("notas", []).append(note)
+
+    # Paso 1: el docente confirma o corrige curso, área, tema y duración.
+    if step == 1:
+        merged = dict(session.context or {})
+        if context_update:
+            merged.update({
+                k: v for k, v in context_update.items()
+                if v is not None and str(v).strip() != ""
+            })
+        normalized = _normalize_class_context(merged)
+        session.context = normalized
+        answers.update(normalized)
+
+    if step >= 5:
+        draft = _create_sequence_draft(
+            db, iddocente=session.iddocente, institution_id=session.institution_id,
+            context=session.context or {}, answers=answers,
+        )
+        session.state = {
+            "flow": "prepare_class", "step": 6, "answers": answers,
+            "draft_id": draft.id, "completed": True,
+        }
+        db.flush()
+        _add_message(
+            db, session.id, "assistant",
+            "Preparé la secuencia y la guía. Revisa las versiones docente y estudiante.",
+            [{"id": "editar", "label": "Editar"}, {"id": "aplicar", "label": "Revisar y guardar"}],
+            evidence={"draft_id": draft.id},
+        )
+        return {
+            "session_id": session.id,
+            "completed": True,
+            "context": _normalize_class_context(session.context),
+            "context_summary": _context_summary(session.context or {}),
+            "step": {
+                "step": 6,
+                "question": "Revisa y aplica.",
+                "options": [
+                    {"id": "editar", "label": "Editar"},
+                    {"id": "aplicar", "label": "Revisar y guardar"},
+                ],
+            },
+            "draft": draft_out(draft),
+        }
+
+    next_step = step + 1
+    session.state = {"flow": "prepare_class", "step": next_step, "answers": answers}
+    db.flush()
+    q = _guided_question(next_step, session.context)
+    _add_message(db, session.id, "assistant", q["question"], q["options"])
+    return {
+        "session_id": session.id,
+        "completed": False,
+        "step": q,
+        "answers": answers,
+        "context": _normalize_class_context(session.context),
+        "context_summary": _context_summary(session.context or {}),
+    }
+
+
+# ============================ borradores ============================
+
+def _malla_source(db: Session, institution_id: str) -> List[Dict[str, Any]]:
+    refs: List[Dict[str, Any]] = []
+    for doc_type in ("malla", "sie", "pei", "calendario"):
+        doc = copilot_repo.active_doc(db, institution_id, doc_type)
+        if doc is not None:
+            refs.append({
+                "type": doc_type, "name": doc.name, "version": doc.version,
+            })
+    return refs
+
+
+def _create_sequence_draft(
+    db: Session, *, iddocente: int, institution_id: str,
+    context: Dict[str, Any], answers: Dict[str, Any],
+) -> TaDraft:
+    from app.teacher_agent.class_prep import (
+        build_class_evidence_pack,
+        generate_sequence_content,
+    )
+
+    pack_context = dict(context or {})
+    if not pack_context.get("period_id") and answers.get("period_id"):
+        pack_context["period_id"] = answers.get("period_id")
+
+    pack = build_class_evidence_pack(
+        db,
+        iddocente=iddocente,
+        institution_id=institution_id,
+        context=pack_context,
+        answers=answers or {},
+    )
+    generated = generate_sequence_content(pack)
+    resolved = pack.get("resolved") or {}
+    doc_sources = _malla_source(db, institution_id)
+    sources = list(pack.get("sources") or []) + doc_sources
+    limits = list(pack.get("limits") or [])
+    if not doc_sources and not any(s.get("type") == "malla" for s in sources):
+        limits.append("Pendiente de contrastar con la malla institucional.")
+
+    content = {
+        "title": generated.get("title") or f"Secuencia didáctica: {resolved.get('tema')}",
+        "context": {
+            "curso": resolved.get("curso") or pack_context.get("curso"),
+            "area": resolved.get("area") or pack_context.get("area"),
+            "tema": resolved.get("tema") or pack_context.get("tema"),
+            "duracion_min": resolved.get("duracion_min") or pack_context.get("duracion_min"),
+            "period_id": resolved.get("period_id"),
+            "id_grado_asignatura": resolved.get("id_grado_asignatura"),
+            "matched_loads": resolved.get("matched_loads") or [],
+        },
+        "purpose": generated.get("purpose"),
+        "success_criteria": generated.get("success_criteria") or [],
+        "sequence": generated.get("sequence") or [],
+        "supports": generated.get("supports"),
+        "practice": generated.get("practice"),
+        "evaluation": generated.get("evaluation") or {},
+        "teacher_notes": generated.get("teacher_notes") or [],
+        "student_version": generated.get("student_version") or {},
+        "evidence_pack": {
+            "logros": pack.get("logros") or [],
+            "evidencias": pack.get("evidencias") or [],
+            "desempeno": pack.get("desempeno") or {},
+            "actividades_recientes": pack.get("actividades_recientes") or [],
+            "malla_temas": pack.get("malla_temas") or [],
+            "preferences": pack.get("preferences") or {},
+        },
+        "generation": generated.get("generation") or {},
+        "sources": sources,
+        "limits": limits,
+    }
+    task_id = pack_context.get("task_id")
+    draft = TaDraft(
+        institution_id=institution_id,
+        iddocente=iddocente,
+        task_id=int(task_id) if task_id else None,
+        kind="secuencia",
+        title=content["title"],
+        content=content,
+        source_refs=sources,
+        version=1,
+        audience="docente",
+        status="borrador",
+    )
+    db.add(draft)
+    db.flush()
+    return draft
+
+
+def draft_out(draft: TaDraft) -> Dict[str, Any]:
+    content = draft.content or {}
+    return {
+        "id": draft.id,
+        "kind": draft.kind,
+        "title": draft.title,
+        "status": draft.status,
+        "version": draft.version,
+        "audience": draft.audience,
+        "content": content,
+        "teacher_version": content,
+        "student_version": content.get("student_version") or {},
+        "sources": draft.source_refs or [],
+        "limits": content.get("limits") or [],
+        "verification": draft.verification or {},
+    }
+
+
+def get_draft(db: Session, draft_id: int, institution_id: str, audience: str = "docente") -> Dict[str, Any]:
+    draft = db.get(TaDraft, draft_id)
+    if draft is None or draft.institution_id != institution_id:
+        raise ValueError("Borrador no encontrado")
+    out = draft_out(draft)
+    if audience == "estudiante":
+        out["content"] = out["student_version"]
+        out["teacher_version"] = {}
+    return out
+
+
+def draft_action(
+    db: Session, *, draft: TaDraft, action: str, payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    content = dict(draft.content or {})
+    action = (action or "").strip().lower()
+    if action in {"more_short", "mas_corto"}:
+        for item in content.get("sequence", []):
+            item["descripcion"] = str(item.get("descripcion", ""))[:140]
+    elif action in {"with_drawings", "add_visual", "apoyo_visual"}:
+        content.setdefault("supports", [])
+        if isinstance(content["supports"], str):
+            content["supports"] = [content["supports"]]
+        content["supports"].append("Apoyo visual: diagrama del ejemplo y pasos clave.")
+    elif action in {"no_internet", "adaptar_imprimir", "print"}:
+        content["printable"] = True
+        content["note"] = "Versión imprimible sin dependencia de internet."
+    elif action in {"change_difficulty", "cambiar_dificultad"}:
+        content["difficulty"] = payload.get("difficulty") or "adaptada"
+    elif action == "edit":
+        for key, value in (payload or {}).items():
+            if key in {"title", "purpose"}:
+                content[key] = value
+            elif key == "sequence" and isinstance(value, list):
+                content["sequence"] = value
+        if payload.get("title"):
+            draft.title = payload["title"]
+    else:
+        raise ValueError(f"Acción de borrador inválida: {action}")
+    draft.content = content
+    draft.version = int(draft.version or 1) + 1
+    db.flush()
+    return draft_out(draft)
+
+
+def apply_draft(
+    db: Session, *, draft: TaDraft, approve: bool, note: Optional[str],
+) -> Dict[str, Any]:
+    verification = verify_draft(
+        db, draft=draft, institution_id=draft.institution_id
+    )
+    if not approve:
+        return {
+            "draft": draft_out(draft),
+            "verification": verification,
+            "status": "requiere_aprobacion",
+            "message": "El docente debe aprobar esta vista previa para guardarla.",
+        }
+    if verification.get("blocking") and not (note or "").strip():
+        raise ValueError(
+            "La verificación encontró bloqueos. Corrige el borrador o registra "
+            "un motivo de excepción en la nota."
+        )
+    draft.status = "aprobado"
+    if draft.task_id:
+        task = db.get(TaTask, draft.task_id)
+        if task:
+            task.status = "aprobada"
+            task.result = {"draft_id": draft.id}
+    if note:
+        content = dict(draft.content or {})
+        content["approval_note"] = note
+        draft.content = content
+    db.flush()
+    return {
+        "draft": draft_out(draft), "verification": verification,
+        "status": "aprobado", "note": note,
+    }
+
+
+def register_execution(
+    db: Session, *, draft: TaDraft, note: Optional[str],
+) -> Dict[str, Any]:
+    if not (note or "").strip():
+        raise ValueError("Registrar la aplicación requiere una nota de ejecución.")
+    draft.status = "ejecutado"
+    content = dict(draft.content or {})
+    content["execution"] = {"note": note, "registered_at": _now().isoformat()}
+    draft.content = content
+    if draft.task_id:
+        task = db.get(TaTask, draft.task_id)
+        if task is not None:
+            task.status = "ejecutada"
+            task.result = {"draft_id": draft.id, "executed": True}
+    db.flush()
+    return {"draft": draft_out(draft), "status": "ejecutado"}
+
+
+# ============================ evidencias ============================
+
+def _evidence_out(row: TaEvidence) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "competence": row.competence,
+        "contribution": row.contribution,
+        "criterion": row.criterion,
+        "description": row.description,
+        "source_activity": row.source_activity,
+        "file_ref": row.file_ref,
+        "author": row.author,
+        "version": row.version,
+        "access_level": row.access_level,
+        "observed_result": row.observed_result,
+        "kind": row.kind,
+        "competency_type": row.competency_type,
+        "criterion_refs": row.criterion_refs or [],
+        "evidence_date": row.evidence_date.isoformat() if row.evidence_date else None,
+        "cut": row.cut,
+        "plan_id": row.plan_id,
+        "status": row.status,
+        "reviewer": row.reviewer,
+        "observations": row.observations,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def create_evidence(db: Session, *, institution_id: str, iddocente: int, **fields: Any) -> Dict[str, Any]:
+    row = TaEvidence(institution_id=institution_id, iddocente=iddocente, **fields)
+    db.add(row)
+    db.flush()
+    return _evidence_out(row)
+
+
+def update_evidence(db: Session, *, row: TaEvidence, status: str, **fields: Any) -> Dict[str, Any]:
+    status = (status or "").strip().lower()
+    if status not in EVIDENCE_STATUSES:
+        raise ValueError(f"Estado de evidencia inválido. Usa: {sorted(EVIDENCE_STATUSES)}")
+    new_kind = (fields.get("kind") or row.kind or "trabajada").lower()
+    if new_kind not in {"preparada", "trabajada", "aprendizaje"}:
+        raise ValueError("Tipo de evidencia inválido. Usa: preparada, trabajada o aprendizaje.")
+    if status == "validada" and not (fields.get("observations") or row.observations):
+        raise ValueError("Validar una evidencia requiere observación o criterio verificado.")
+    if new_kind == "aprendizaje" and status == "validada" and not (
+        fields.get("observed_result") or row.observed_result
+    ):
+        raise ValueError("Una evidencia de aprendizaje requiere resultado observado.")
+    row.status = status
+    row.kind = new_kind
+    for key in ("observations", "reviewer", "observed_result", "competency_type",
+                "criterion_refs", "evidence_date", "cut", "plan_id"):
+        if key in fields and fields[key] is not None:
+            setattr(row, key, fields[key])
+    db.flush()
+    return _evidence_out(row)
+
+
+def list_evidence(db: Session, *, institution_id: str, iddocente: int) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(TaEvidence)
+        .filter(TaEvidence.institution_id == institution_id, TaEvidence.iddocente == iddocente)
+        .order_by(TaEvidence.created_at.desc())
+        .all()
+    )
+    return [_evidence_out(r) for r in rows]
+
+
+# ============================ agenda / familias ============================
+
+def _proposed_slots(now: Optional[datetime] = None) -> List[str]:
+    base = (now or _now()).date()
+    slots: List[str] = []
+    day = base + timedelta(days=1)
+    while len(slots) < 3:
+        if day.weekday() < 5:
+            for hour in ("07:00", "09:00", "11:00"):
+                slots.append(f"{day.isoformat()} {hour}")
+                if len(slots) >= 3:
+                    break
+        day += timedelta(days=1)
+    return slots
+
+
+def create_appointment(
+    db: Session, *, institution_id: str, iddocente: int, student_ref: str,
+    guardian: Optional[str], reason: str, duration_min: int, channel: str,
+    guardian_authorized: bool = False,
+) -> Dict[str, Any]:
+    slots = _proposed_slots()
+    message = (
+        f"Estimado(a) {guardian or 'acudiente'}: le propongo una reunión de "
+        f"{duration_min} minutos para hablar sobre {student_ref}. "
+        f"Motivo: {reason}. Horarios propuestos: {', '.join(slots)}."
+    )
+    row = TaAppointment(
+        institution_id=institution_id,
+        iddocente=iddocente,
+        student_ref=student_ref,
+        guardian=guardian,
+        reason=reason,
+        duration_min=duration_min,
+        proposed_slots=slots,
+        status="propuesta",
+        channel=channel,
+        message=message,
+        guardian_authorized=guardian_authorized,
+    )
+    db.add(row)
+    db.flush()
+    return {
+        "id": row.id,
+        "status": row.status,
+        "proposed_slots": slots,
+        "message": message,
+        "guardian_authorized": guardian_authorized,
+        "note": (
+            "Horario propuesto; no está reservado hasta confirmación."
+            + (" Verifica la autorización del acudiente antes del envío."
+               if not guardian_authorized else "")
+        ),
+    }
+
+
+def confirm_appointment(
+    db: Session, *, row: TaAppointment, slot: str, approve: bool, channel: Optional[str],
+    message: Optional[str],
+) -> Dict[str, Any]:
+    if not approve:
+        raise ValueError("La cita no se confirma sin aprobación explícita.")
+    if slot not in (row.proposed_slots or []):
+        raise ValueError("El horario no está entre los propuestos.")
+    row.status = "confirmada"
+    row.selected_slot = slot
+    row.channel = channel or row.channel
+    if message:
+        row.message = message
+    db.flush()
+    return {
+        "id": row.id,
+        "status": row.status,
+        "selected_slot": row.selected_slot,
+        "channel": row.channel,
+        "guardian_authorized": bool(row.guardian_authorized),
+        "note": (
+            "Confirmación registrada en el sistema; el envío externo debe verificarse."
+            + ("" if row.guardian_authorized
+               else " Falta verificar que el acudiente esté autorizado.")
+        ),
+    }
+
+
+def reschedule_appointment(
+    db: Session, *, row: TaAppointment, slot: str, reason: Optional[str]
+) -> Dict[str, Any]:
+    row.status = "reprogramada"
+    row.selected_slot = None
+    row.proposed_slots = _proposed_slots() + [slot]
+    row.reason = (row.reason or "") + (f" | Reprogramación: {reason}" if reason else "")
+    db.flush()
+    return {"id": row.id, "status": row.status, "proposed_slots": row.proposed_slots}
+
+
+def list_appointments(db: Session, *, institution_id: str, iddocente: int) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(TaAppointment)
+        .filter(TaAppointment.institution_id == institution_id, TaAppointment.iddocente == iddocente)
+        .order_by(TaAppointment.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id": r.id, "student_ref": r.student_ref, "guardian": r.guardian,
+            "reason": r.reason, "status": r.status, "selected_slot": r.selected_slot,
+            "proposed_slots": r.proposed_slots or [], "channel": r.channel,
+            "message": r.message,
+        }
+        for r in rows
+    ]
+
+
+def create_agreement(
+    db: Session, *, institution_id: str, iddocente: int, appointment_id: Optional[int],
+    commitments: List[Dict[str, Any]], responsible: Optional[str], review_date: Optional[date],
+) -> Dict[str, Any]:
+    row = TaAgreement(
+        institution_id=institution_id, appointment_id=appointment_id, iddocente=iddocente,
+        commitments=commitments, responsible=responsible, review_date=review_date,
+        status="borrador",
+    )
+    db.add(row)
+    db.flush()
+    return {
+        "id": row.id, "status": row.status, "commitments": row.commitments,
+        "responsible": row.responsible, "review_date": row.review_date.isoformat() if row.review_date else None,
+        "note": "Borrador de acta; no inventa asistencia ni firmas.",
+    }
+
+
+def verify_agreement(db: Session, *, row: TaAgreement, verified: bool, note: Optional[str]) -> Dict[str, Any]:
+    row.verified = verified
+    row.status = "verificado" if verified else "borrador"
+    if note:
+        row.responsible = row.responsible or note
+    db.flush()
+    return {"id": row.id, "status": row.status, "verified": row.verified}
+
+
+def coexistence_route(facts: str) -> Dict[str, Any]:
+    text = (facts or "").lower()
+    urgent = any(k in text for k in ("riesgo", "violencia", "agresión", "agresion", "arma", "suicidio"))
+    return {
+        "urgent": urgent,
+        "route": (
+            "Ruta urgente aprobada: informar de inmediato al contacto institucional y activar el protocolo."
+            if urgent
+            else "Ruta de acompañamiento: registrar hechos, consultar el manual de convivencia y citar al responsable."
+        ),
+        "responsible": "Coordinación de convivencia",
+        "steps": [
+            "Registrar hechos observables y fecha.",
+            "Consultar el protocolo institucional vigente.",
+            "Informar al responsable; no clasificar ni imponer medidas desde el agente.",
+            "Hacer seguimiento y conservar evidencia.",
+        ],
+        "note": "La clasificación y las decisiones corresponden a los responsables institucionales.",
+    }
+
+
+# ============================ POA / administración ============================
+
+def _poa_out(row: TaPoaTask) -> Dict[str, Any]:
+    return {
+        "id": row.id, "title": row.title, "goal": row.goal, "steps": row.steps,
+        "responsible": row.responsible, "due_date": row.due_date.isoformat() if row.due_date else None,
+        "status": row.status, "evidence": row.evidence, "approval_required": row.approval_required,
+    }
+
+
+def create_poa_task(db: Session, *, institution_id: str, iddocente: int, **fields: Any) -> Dict[str, Any]:
+    row = TaPoaTask(institution_id=institution_id, iddocente=iddocente, **fields)
+    db.add(row)
+    db.flush()
+    return _poa_out(row)
+
+
+def list_poa(db: Session, *, institution_id: str, iddocente: int) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(TaPoaTask)
+        .filter(TaPoaTask.institution_id == institution_id, TaPoaTask.iddocente == iddocente)
+        .order_by(TaPoaTask.due_date.is_(None), TaPoaTask.due_date)
+        .all()
+    )
+    return [_poa_out(r) for r in rows]
+
+
+def poa_action(
+    db: Session, *, row: TaPoaTask, action: str, payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    action = (action or "").strip().lower()
+    if action == "preparar_informe":
+        row.result = {
+            "draft": f"Informe de avance: {row.title}",
+            "sections": ["Contexto", "Avances", "Evidencias", "Faltantes", "Siguiente paso"],
+        }
+        row.status = "requiere_revision"
+    elif action == "preparar_reunion":
+        row.result = {
+            "agenda": ["Revisar avances", "Acuerdos", "Responsables", "Fecha de seguimiento"],
+            "acta": "Borrador de acta sujeto a validación.",
+        }
+        row.status = "en_preparacion"
+    elif action == "solicitar_recurso":
+        row.result = {"request": payload.get("resource") or "Recurso educativo"}
+        row.status = "pendiente"
+    elif action == "formacion":
+        row.result = {"training": payload.get("training") or "Acción de formación"}
+    elif action == "entregar_documento":
+        from app.copilot.models import InstitutionalTemplate
+        from app.copilot.templates import fill_template
+
+        tpl = db.get(InstitutionalTemplate, int(payload.get("template_id") or 0))
+        if tpl is None or tpl.institution_id != row.institution_id:
+            raise ValueError("Plantilla no encontrada")
+        filled = fill_template(db, template=tpl, values=payload.get("values") or {}, output_name=None)
+        delivery = TaDocumentDelivery(
+            institution_id=row.institution_id, iddocente=row.iddocente,
+            template_id=tpl.id, filename=filled["filename"], content=filled["content"],
+            fields=payload.get("values") or {}, status="borrador",
+        )
+        db.add(delivery)
+        db.flush()
+        row.result = {"delivery_id": delivery.id, "filename": delivery.filename}
+        row.status = "requiere_revision"
+    else:
+        raise ValueError(f"Acción POA inválida: {action}")
+    db.flush()
+    return {"poa": _poa_out(row), "result": row.result}
+
+
+def return_delivery(
+    db: Session, *, row: TaDocumentDelivery, observations: str,
+) -> Dict[str, Any]:
+    if not (observations or "").strip():
+        raise ValueError("Devolver una entrega requiere observaciones.")
+    row.status = "devuelto"
+    row.verified_received = False
+    row.observations = observations
+    db.flush()
+    return {"id": row.id, "status": row.status, "observations": observations}
+
+
+def send_delivery(
+    db: Session, *, row: TaDocumentDelivery, approve: bool, verified_received: bool,
+    observations: Optional[str],
+) -> Dict[str, Any]:
+    if not approve:
+        raise ValueError("El documento no se envía sin aprobación.")
+    if not verified_received:
+        raise ValueError("No se declara entrega exitosa sin verificación de recepción.")
+    row.status = "entregado_verificado"
+    row.verified_received = True
+    row.observations = observations
+    db.flush()
+    return {"id": row.id, "status": row.status, "verified_received": True}
+
+
+# ============================ chat con capacidades de Mao ============================
+
+async def run_agent_chat(*, payload: Any, role: str) -> Dict[str, Any]:
+    import os
+
+    from openai import OpenAI
+
+    client = OpenAI(
+        api_key=(os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
+    )
+    return await copilot_agent.run_turn(
+        client=client,
+        db_url=payload.db_url,
+        iddocente=payload.iddocente,
+        institution_id=payload.institution_id or "default",
+        message=payload.message,
+        history=payload.conversation_history,
+        period_id=payload.period_id,
+        role=role,
+        conversation_id=payload.conversation_id,
+        refresh_recommendations=False,
+    )
+
+
+# ============================ verificación y fuentes ============================
+
+def verify_draft(db: Session, *, draft: TaDraft, institution_id: str) -> Dict[str, Any]:
+    return verify_draft_engine(db, draft=draft, institution_id=institution_id)
+
+
+def sources_context(db: Session, *, institution_id: str) -> Dict[str, Any]:
+    from app.copilot.models import InstitutionalTemplate
+
+    docs = copilot_repo.list_active_docs(db, institution_id)
+    rules = copilot_repo.active_rules(db, institution_id)
+    templates = (
+        db.query(InstitutionalTemplate)
+        .filter(
+            InstitutionalTemplate.institution_id == institution_id,
+            InstitutionalTemplate.is_active.is_(True),
+        )
+        .all()
+    )
+    return {
+        "documents": [
+            {
+                "type": d.doc_type, "name": d.name, "version": d.version,
+                "approved_at": str(d.approved_at) if getattr(d, "approved_at", None) else None,
+                "validity": getattr(d, "validity", None),
+                "scope": getattr(d, "scope", None),
+            }
+            for d in docs
+        ],
+        "rules": [
+            {"code": r.code, "name": r.name, "scope": r.scope,
+             "severity": r.severity, "version": r.version}
+            for r in rules
+        ],
+        "templates": [
+            {"id": t.id, "name": t.name, "version": t.version, "filename": t.filename}
+            for t in templates
+        ],
+        "note": (
+            "El agente usa solo documentos activos. Si hay discrepancia entre "
+            "versiones, la resolución corresponde al responsable institucional."
+        ),
+    }
+
+
+# ============================ recordatorios y POA ============================
+
+def build_reminders(
+    db: Session, *, institution_id: str, iddocente: int, days: int = 3,
+) -> Dict[str, Any]:
+    from datetime import date, timedelta
+
+    today = date.today()
+    limit = today + timedelta(days=max(1, days))
+    items: List[Dict[str, Any]] = []
+    for task in (
+        db.query(TaTask)
+        .filter(
+            TaTask.institution_id == institution_id,
+            TaTask.iddocente == iddocente,
+            TaTask.status.notin_(["cerrada", "descartada"]),
+        )
+        .all()
+    ):
+        if task.due_date and task.due_date <= limit:
+            items.append({
+                "kind": "tarea", "id": task.id, "title": task.title,
+                "due": task.due_date.isoformat(), "priority": task.priority,
+                "status": task.status,
+            })
+        elif task.remind_at and task.remind_at.date() <= limit:
+            items.append({
+                "kind": "recordatorio", "id": task.id, "title": task.title,
+                "due": task.remind_at.date().isoformat(), "priority": task.priority,
+                "status": task.status,
+            })
+    for poa in (
+        db.query(TaPoaTask)
+        .filter(
+            TaPoaTask.institution_id == institution_id,
+            TaPoaTask.iddocente == iddocente,
+            TaPoaTask.status.notin_(["cerrada", "al_dia"]),
+        )
+        .all()
+    ):
+        if poa.due_date and poa.due_date <= limit:
+            items.append({
+                "kind": "poa", "id": poa.id, "title": poa.title,
+                "due": poa.due_date.isoformat(), "priority": 70,
+                "status": poa.status,
+            })
+    for appt in (
+        db.query(TaAppointment)
+        .filter(
+            TaAppointment.institution_id == institution_id,
+            TaAppointment.iddocente == iddocente,
+            TaAppointment.status.in_(["propuesta", "confirmada", "reprogramada"]),
+        )
+        .all()
+    ):
+        slot = appt.selected_slot or (appt.proposed_slots or [None])[0]
+        if slot and slot[:10] <= limit.isoformat():
+            items.append({
+                "kind": "cita", "id": appt.id, "title": f"Cita con {appt.guardian or appt.student_ref}",
+                "due": slot, "priority": 65, "status": appt.status,
+            })
+    items.sort(key=lambda x: (x["due"], -int(x["priority"])))
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for item in items:
+        grouped.setdefault(item["due"][:10], []).append(item)
+    return {
+        "window_days": days,
+        "items": items,
+        "grouped": grouped,
+        "summary": (
+            f"{len(items)} recordatorio(s) en los próximos {days} días. "
+            "Se agrupan para no interrumpir; solo lo urgente se marca prioritario."
+        ),
+        "urgent": [i for i in items if i["due"] <= (today + timedelta(days=1)).isoformat()],
+    }
+
+
+def poa_summary(db: Session, *, institution_id: str, iddocente: int) -> Dict[str, Any]:
+    rows = (
+        db.query(TaPoaTask)
+        .filter(TaPoaTask.institution_id == institution_id, TaPoaTask.iddocente == iddocente)
+        .all()
+    )
+    buckets = {"al_dia": [], "pendiente": [], "requiere_revision": [], "sin_informacion": []}
+    for row in rows:
+        status = (row.status or "").lower()
+        if status in {"cerrada", "al_dia"}:
+            buckets["al_dia"].append(row)
+        elif status == "requiere_revision":
+            buckets["requiere_revision"].append(row)
+        elif status in {"pendiente", "en_preparacion"}:
+            buckets["pendiente"].append(row)
+        else:
+            buckets["sin_informacion"].append(row)
+    return {
+        "counts": {key: len(value) for key, value in buckets.items()},
+        "tasks": [
+            {
+                "id": row.id, "title": row.title, "status": row.status,
+                "due_date": row.due_date.isoformat() if row.due_date else None,
+                "responsible": row.responsible, "approval_required": row.approval_required,
+            }
+            for row in rows
+        ],
+        "explanation": (
+            "El cumplimiento compara compromisos aplicables con sus criterios y "
+            "soportes; no mide calidad pedagógica por sí solo."
+        ),
+        "note": "Estados: al día, pendiente, requiere revisión y sin información.",
+    }
+
+
+# ============================ evidencias: tipos y matriz ============================
+
+def _evidence_group_key(kind: str) -> str:
+    return "funcional" if kind == "funcional" else "comportamental"
+
+
+def evidence_matrix(
+    db: Session, *, institution_id: str, iddocente: int,
+) -> Dict[str, Any]:
+    rows = (
+        db.query(TaEvidence)
+        .filter(TaEvidence.institution_id == institution_id, TaEvidence.iddocente == iddocente)
+        .all()
+    )
+    groups: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        gtype = row.competency_type or "funcional"
+        group = groups.setdefault(gtype, {
+            "competency_type": gtype,
+            "competences": {},
+            "total": 0,
+            "by_status": {},
+            "by_kind": {},
+        })
+        group["total"] += 1
+        group["by_status"][row.status] = group["by_status"].get(row.status, 0) + 1
+        group["by_kind"][row.kind or "trabajada"] = group["by_kind"].get(row.kind or "trabajada", 0) + 1
+        comp = group["competences"].setdefault(
+            row.competence or "Sin competencia",
+            {"total": 0, "validated": 0, "kinds": {}, "criteria": []},
+        )
+        comp["total"] += 1
+        if row.status == "validada":
+            comp["validated"] += 1
+        comp["kinds"][row.kind or "trabajada"] = comp["kinds"].get(row.kind or "trabajada", 0) + 1
+        comp["criteria"].append(row.criterion)
+    missing = []
+    for gtype, group in groups.items():
+        for name, comp in group["competences"].items():
+            if comp["validated"] == 0:
+                missing.append({
+                    "competency_type": gtype, "competence": name,
+                    "reason": "Sin evidencia validada.",
+                })
+            if "aprendizaje" not in comp["kinds"]:
+                missing.append({
+                    "competency_type": gtype, "competence": name,
+                    "reason": "Falta evidencia de aprendizaje alcanzado.",
+                })
+    reviewed = sum(1 for r in rows if r.status in {"validada", "devuelta"})
+    return {
+        "groups": list(groups.values()),
+        "missing": missing,
+        "totals": {
+            "evidences": len(rows),
+            "reviewed": reviewed,
+            "reviewed_pct": round(reviewed / len(rows) * 100, 1) if rows else 0.0,
+        },
+        "reference_weights": {
+            "funcional": 70,
+            "comportamental": 30,
+            "note": "Pesos de referencia del Decreto 3782; no son un puntaje calculado.",
+        },
+        "note": (
+            "El porcentaje revisado no es puntaje de desempeño. El evaluador "
+            "conserva la valoración y la decisión final."
+        ),
+    }
+
+
+# ============================ planes separados ============================
+
+PLAN_KINDS = {"pdm": "Plan de mejoramiento del estudiante",
+              "pdd": "Plan de desarrollo personal y profesional",
+              "pmi": "Plan de mejoramiento institucional"}
+
+
+def _plan_out(row: TaPlan) -> Dict[str, Any]:
+    return {
+        "id": row.id, "kind": row.kind,
+        "kind_label": PLAN_KINDS.get(row.kind, row.kind),
+        "student_ref": row.student_ref, "title": row.title,
+        "learning": row.learning, "starting_point": row.starting_point,
+        "goal": row.goal, "activity": row.activity, "support": row.support,
+        "responsible": row.responsible,
+        "review_date": row.review_date.isoformat() if row.review_date else None,
+        "expected_evidence": row.expected_evidence,
+        "status": row.status, "result": row.result, "source": row.source,
+    }
+
+
+def create_plan(db: Session, *, institution_id: str, iddocente: int, **fields: Any) -> Dict[str, Any]:
+    kind = str(fields.get("kind") or "pdm").lower()
+    if kind not in PLAN_KINDS:
+        raise ValueError(f"Tipo de plan inválido. Usa: {sorted(PLAN_KINDS)}")
+    if kind == "pdm" and not fields.get("student_ref"):
+        raise ValueError("El plan del estudiante requiere student_ref.")
+    row = TaPlan(institution_id=institution_id, iddocente=iddocente, **fields)
+    db.add(row)
+    db.flush()
+    return _plan_out(row)
+
+
+def list_plans(db: Session, *, institution_id: str, iddocente: int, kind: Optional[str] = None) -> List[Dict[str, Any]]:
+    q = db.query(TaPlan).filter(
+        TaPlan.institution_id == institution_id, TaPlan.iddocente == iddocente
+    )
+    if kind:
+        q = q.filter(TaPlan.kind == kind)
+    return [_plan_out(r) for r in q.order_by(TaPlan.created_at.desc()).all()]
+
+
+def prepare_student_plan(
+    db: Session, *, institution_id: str, iddocente: int, db_url: str,
+    student_ref: str, period_id: Optional[int],
+) -> Dict[str, Any]:
+    preview = copilot_agent.execute_tool(
+        "prepare_student_pdm", {"student_ref": student_ref},
+        db_url=db_url, iddocente=iddocente, institution_id=institution_id,
+        period_id=period_id, role="docente",
+        user_message=f"Prepara un plan de mejoramiento para {student_ref}",
+    )
+    if preview.get("error"):
+        return preview
+    analysis = preview.get("analysis") or {}
+    args = preview.get("proposed_args") or {}
+    if args:
+        plan = create_plan(
+            db, institution_id=institution_id, iddocente=iddocente,
+            kind="pdm", student_ref=args.get("student_ref") or student_ref,
+            title=f"Plan de mejoramiento · {args.get('student_ref') or student_ref}",
+            learning=", ".join(analysis.get("weak_subjects") or []),
+            starting_point="; ".join(
+                f"{s['asignatura']}: {s['promedio']}" for s in analysis.get("subjects") or []
+            ),
+            goal=args.get("objective") or "",
+            activity="; ".join(
+                a.get("accion_sugerida", "") for a in args.get("activities") or []
+            ),
+            support="Refuerzo focalizado y práctica guiada.",
+            responsible=f"Docente {iddocente}",
+            expected_evidence=args.get("evidence_expected") or "",
+            status="borrador",
+            source={"type": "copilot_pdm", "student": analysis.get("student")},
+        )
+        preview["plan"] = plan
+    preview["separate_plan_note"] = (
+        "El PDM del estudiante no es el plan de desarrollo docente ni el plan "
+        "institucional; se gestionan con responsables y criterios propios."
+    )
+    return preview
+
+
+def review_plan(
+    db: Session, *, row: TaPlan, action: str, note: Optional[str],
+    evidence_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    action = (action or "").lower()
+    if action not in {"continuar", "ajustar", "cerrar"}:
+        raise ValueError("Acción inválida. Usa: continuar, ajustar o cerrar.")
+    if not (note or "").strip():
+        raise ValueError("La revisión requiere observación o evidencia.")
+    if action == "cerrar" and not evidence_id:
+        raise ValueError("Cerrar un plan requiere vincular una evidencia.")
+    row.status = "cerrado" if action == "cerrar" else "en_revision"
+    row.result = {"action": action, "note": note, "evidence_id": evidence_id}
+    db.flush()
+    return _plan_out(row)
+
+
+def session_state(
+    db: Session, *, session_id: int, institution_id: str,
+) -> Dict[str, Any]:
+    session = get_session(db, session_id, institution_id)
+    messages = (
+        db.query(TaMessage)
+        .filter(TaMessage.session_id == session.id)
+        .order_by(TaMessage.id.asc())
+        .all()
+    )
+    return {
+        "id": session.id,
+        "context": session.context or {},
+        "state": session.state or {},
+        "messages": [
+            {"role": m.role, "content": m.content, "options": m.options or [],
+             "created_at": m.created_at.isoformat() if m.created_at else None}
+            for m in messages
+        ],
+    }

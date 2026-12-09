@@ -321,7 +321,7 @@ def needs_exploratory_sql(consulta: str) -> bool:
     return bool(_SQL_EXPLORATORY_RE.search(soft))
 
 
-def extract_attention_threshold(consulta: str, default: float = 3.5) -> float:
+def extract_attention_threshold(consulta: str, default: float = 3.0) -> float:
     """Lee umbral de frases como 'bajo 3.0', 'menor a 3', 'umbral 2.5'."""
     if not consulta:
         return default
@@ -695,55 +695,62 @@ async def get_attendance_summary(
 async def get_students_needing_attention(
     iddocente: int,
     db_url: str,
-    threshold: float = 3.5,
+    threshold: float = 3.0,
     limit: int = 15,
     consulta: Optional[str] = None,
+    period_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """
-    Low averages by idmatricula. Note: some restored DBs have notas whose
-    idmatricula no longer exists in acad_estumatricula; we still return the
-    academic signal without requiring the name join.
+    """Students whose average is strictly below the threshold.
+
+    If ``period_id`` is provided, the average is scoped to that period (this is
+    what the dashboard uses). Otherwise it aggregates all periods.
     """
     try:
+        period_filter = (
+            "AND act.idperiodo = :period_id" if period_id is not None else ""
+        )
+        sql = """
+            SELECT
+                em.id AS idmatricula,
+                TRIM(
+                    COALESCE(e.primer_nombre, '') || ' ' ||
+                    COALESCE(e.segundo_nombre, '') || ' ' ||
+                    COALESCE(e.primer_apellido, '') || ' ' ||
+                    COALESCE(e.segundo_apellido, '')
+                ) AS estudiante,
+                a.nombre AS asignatura,
+                g.nombre AS grado,
+                gg.nombre AS grupo,
+                ROUND(AVG(an.nota)::numeric, 2) AS promedio,
+                COUNT(an.id) AS total_notas
+            FROM acad_gradosasignaturas ga
+            JOIN acad_asignaturas a ON a.id = ga.idasignatura
+            JOIN acad_gradosgrupos gg ON gg.id = ga.idgrados_grupos
+            JOIN acad_grados g ON g.id = gg.idgrado
+            JOIN acad_actividades act ON act.idgrados_asignatura = ga.id
+            JOIN acad_actividades_notas an ON an.idactividad = act.id
+            JOIN acad_matricula_academica ma ON ma.id = an.idmatricula
+            JOIN acad_estumatricula em ON em.id = ma.idestumatricula
+            JOIN estu_estudiantes e ON e.id = em.idestudiante
+            WHERE ga.iddocente = :iddocente
+              AND COALESCE(ga.estado, 'on') = 'on'
+              AND an.nota IS NOT NULL
+              {period_filter}
+            GROUP BY em.id, e.primer_nombre, e.segundo_nombre,
+                     e.primer_apellido, e.segundo_apellido,
+                     a.nombre, g.nombre, gg.nombre
+            HAVING ROUND(AVG(an.nota)::numeric, 2) < :threshold
+            ORDER BY promedio ASC
+            LIMIT 200
+        """.format(period_filter=period_filter)
+        params: Dict[str, Any] = {
+            "iddocente": iddocente,
+            "threshold": float(threshold),
+        }
+        if period_id is not None:
+            params["period_id"] = int(period_id)
         with db_manager.get_session_for_url(db_url) as session:
-            # an.idmatricula → acad_matricula_academica.id → idestumatricula → nombre
-            rows = session.execute(
-                text(
-                    """
-                    SELECT
-                        em.id AS idmatricula,
-                        TRIM(
-                            COALESCE(e.primer_nombre, '') || ' ' ||
-                            COALESCE(e.segundo_nombre, '') || ' ' ||
-                            COALESCE(e.primer_apellido, '') || ' ' ||
-                            COALESCE(e.segundo_apellido, '')
-                        ) AS estudiante,
-                        a.nombre AS asignatura,
-                        g.nombre AS grado,
-                        gg.nombre AS grupo,
-                        ROUND(AVG(an.nota)::numeric, 2) AS promedio,
-                        COUNT(an.id) AS total_notas
-                    FROM acad_gradosasignaturas ga
-                    JOIN acad_asignaturas a ON a.id = ga.idasignatura
-                    JOIN acad_gradosgrupos gg ON gg.id = ga.idgrados_grupos
-                    JOIN acad_grados g ON g.id = gg.idgrado
-                    JOIN acad_actividades act ON act.idgrados_asignatura = ga.id
-                    JOIN acad_actividades_notas an ON an.idactividad = act.id
-                    JOIN acad_matricula_academica ma ON ma.id = an.idmatricula
-                    JOIN acad_estumatricula em ON em.id = ma.idestumatricula
-                    JOIN estu_estudiantes e ON e.id = em.idestudiante
-                    WHERE ga.iddocente = :iddocente
-                      AND COALESCE(ga.estado, 'on') = 'on'
-                    GROUP BY em.id, e.primer_nombre, e.segundo_nombre,
-                             e.primer_apellido, e.segundo_apellido,
-                             a.nombre, g.nombre, gg.nombre
-                    HAVING AVG(an.nota) < :threshold
-                    ORDER BY promedio ASC
-                    LIMIT 200
-                    """
-                ),
-                {"iddocente": iddocente, "threshold": threshold},
-            ).fetchall()
+            rows = session.execute(text(sql), params).fetchall()
             all_rows = [
                 {
                     "idmatricula": r.idmatricula,
@@ -753,12 +760,19 @@ async def get_students_needing_attention(
                     "grupo": r.grupo,
                     "promedio": float(r.promedio) if r.promedio is not None else None,
                     "total_notas": r.total_notas,
-                    "umbral": threshold,
+                    "umbral": float(threshold),
                     "origen": "acad_actividades_notas",
                 }
                 for r in rows
+                if r.promedio is not None and float(r.promedio) < float(threshold)
             ]
         matched, meta = _apply_filters(all_rows, consulta=consulta)
+        matched = [
+            r
+            for r in matched
+            if r.get("promedio") is not None
+            and float(r["promedio"]) < float(threshold)
+        ]
         return {"result": matched[:limit], "meta": meta}
     except Exception as e:
         logger.error("get_students_needing_attention failed: %s", e)

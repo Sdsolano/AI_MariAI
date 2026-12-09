@@ -6,9 +6,14 @@ from dotenv import load_dotenv
 
 # Carga las variables ANTES de usarlas
 load_dotenv()
-api_key = os.environ["API_KEY"] 
- # Reemplaza por tu clave real o ponla como variable de entorno
+api_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY")
+if not api_key:
+    raise RuntimeError(
+        "Falta API_KEY / OPENAI_API_KEY en el entorno para el cliente de OpenAI."
+    )
+# Reemplaza por tu clave real o ponla como variable de entorno
 client = openai.Client(api_key=api_key)
+DEFAULT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 def construir_contexto_desde_docs(documentos: List[Document]) -> str:
     """
     Construye un contexto textual a partir de una lista de documentos.
@@ -69,7 +74,7 @@ def buscar_con_websearch(prompt: str, location: dict = None) -> str:
     return texto
 
 
-def preguntar_con_contexto(documentos: List[Document], pregunta: str, modelo: str = "gpt-3.5-turbo") -> str:
+def preguntar_con_contexto(documentos: List[Document], pregunta: str, modelo: str = DEFAULT_MODEL) -> str:
     """
     Usa OpenAI para responder una pregunta usando el contexto dado, con mensajes estructurados.
     La respuesta incluirá las fuentes y páginas como referencias.
@@ -110,7 +115,7 @@ Pregunta:
     return respuesta.choices[0].message.content
 
 
-def preguntar_con_contexto_prediction(contexto:str, modelo: str = "gpt-3.5-turbo") -> str:
+def preguntar_con_contexto_prediction(contexto:str, modelo: str = DEFAULT_MODEL) -> str:
     """
     Usa OpenAI para responder una pregunta usando el contexto dado, con mensajes estructurados.
     La respuesta incluirá las fuentes y páginas como referencias.

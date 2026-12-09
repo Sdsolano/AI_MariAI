@@ -3,18 +3,26 @@
 Mari AI Agent - Main FastAPI Application with ML Prediction Support
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import logging
-import uvicorn
 import sys
 import os
 from pathlib import Path
 
-# Add project root to path
+# Add project root to path and load .env before any module reads os.environ
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
+
+try:  # pragma: no cover - best effort configuration bootstrap
+    from dotenv import load_dotenv
+
+    load_dotenv(project_root / ".env")
+except Exception:  # pragma: no cover
+    pass
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import uvicorn
 
 from app.api.v1.api import api_router
 from app.db.connection import db_manager

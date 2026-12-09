@@ -81,25 +81,31 @@ class DatabaseManager:
                 max_overflow=db_settings.ACADEMIC_DB_MAX_OVERFLOW,
                 pool_timeout=db_settings.ACADEMIC_DB_POOL_TIMEOUT,
                 pool_pre_ping=True,
-                echo=True  # Set to True for SQL debugging
+                echo=False
             )
-            
+
             self.SessionLocal = sessionmaker(
                 autocommit=False,
                 autoflush=False,
                 bind=self.engine
             )
-            
+
             logger.info("✅ Database engine initialized successfully")
             logger.info(f"🔗 Database URL: {db_settings.academic_database_url}")
-            
+
         except Exception as e:
             logger.error(f"❌ Failed to initialize database: {e}")
             raise
-    
+
+    def _ensure_default_engine(self) -> None:
+        """Create the default engine/sessionmaker on first use."""
+        if getattr(self, "SessionLocal", None) is None:
+            self._initialize_engine()
+
     @contextmanager
     def get_session(self) -> Generator[Session, None, None]:
         """Context manager para sesiones de BD"""
+        self._ensure_default_engine()
         session = self.SessionLocal()
         try:
             yield session

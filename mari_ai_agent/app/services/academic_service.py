@@ -6,6 +6,7 @@ from app.models.academic import StudentSummary
 from app.core.utils.validators import validate_student_id
 from app.utils.exceptions import StudentNotFoundError, DataValidationError
 import logging
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 

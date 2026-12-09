@@ -38,7 +38,7 @@ def obtener_cursos(db_url):
     return result
 def take_key():
     load_dotenv()
-    api_key = os.environ["API_KEY"] 
+    api_key = (os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or "") 
     return api_key
 
 

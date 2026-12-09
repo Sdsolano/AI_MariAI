@@ -255,16 +255,47 @@ class MLModelManager:
         else:
             return RiskLevel.BAJO
     
+    @staticmethod
+    def _estimator_importances(model) -> Optional[np.ndarray]:
+        """Resolve feature importances from a bare estimator or a Pipeline.
+
+        A saved model may be a ``sklearn.pipeline.Pipeline`` (e.g. scaler +
+        classifier), which exposes neither ``feature_importances_`` nor
+        ``coef_``. Walk the pipeline steps from the end to find the estimator
+        that actually carries importances.
+        """
+        candidates = [model]
+        named = getattr(model, "named_steps", None)
+        if isinstance(named, dict):
+            candidates.extend(reversed(list(named.values())))
+
+        for est in candidates:
+            fi = getattr(est, "feature_importances_", None)
+            if fi is not None:
+                return np.asarray(fi, dtype=float)
+            coef = getattr(est, "coef_", None)
+            if coef is not None:
+                coef = np.asarray(coef, dtype=float)
+                return np.abs(coef[0] if coef.ndim > 1 else coef)
+        return None
+
     def _get_key_factors(self, features_df: pd.DataFrame, model, model_name: str) -> List[KeyFactor]:
         """Get top factors affecting prediction"""
         try:
-            # Get feature importance
-            if hasattr(model, 'feature_importances_'):
-                importances = model.feature_importances_
-            else:
-                # For logistic regression
-                importances = np.abs(model.coef_[0])
-            
+            importances = self._estimator_importances(model)
+            if importances is None:
+                logger.warning(
+                    "No feature importances available for model %s", model_name
+                )
+                return []
+
+            n_features = len(self.feature_columns)
+            if len(importances) != n_features:
+                # Some pipelines embed feature selection; align conservatively.
+                importances = importances[:n_features]
+                if len(importances) != n_features:
+                    return []
+
             # Get top 5 features
             top_indices = np.argsort(importances)[-5:][::-1]
             

@@ -14,6 +14,8 @@ from app.api.v1.endpoints import (
     prediction,
     recommendation,
     rag,
+    copilot,
+    teacher_agent,
 )
 
 api_router = APIRouter()
@@ -36,6 +38,8 @@ api_router.include_router(
 api_router.include_router(prediction.router, prefix="/prediction", tags=["prediction"])
 api_router.include_router(recommendation.router, prefix="/recommendation", tags=["recommendation"])
 api_router.include_router(rag.router, prefix="/rag", tags=["rag"])
+api_router.include_router(copilot.router, prefix="/copilot", tags=["copilot"])
+api_router.include_router(teacher_agent.router, prefix="/teacher-agent", tags=["teacher-agent"])
 
 # Root endpoint
 @api_router.get("/")
@@ -54,6 +58,7 @@ async def root():
             "teacher_chat": "/api/v1/chat/teacher/",
             "teacher_multiagent": "/api/v1/chat/teacher/multiagent",
             "teacher_responses": "/api/v1/chat/teacher/responses",
+            "teacher_agent": "/api/v1/teacher-agent/",
             "prediction": "/api/v1/prediction/",
             "recommendation": "/api/v1/recommendation/",
             "rag": "/api/v1/rag/",

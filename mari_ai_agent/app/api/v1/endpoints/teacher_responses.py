@@ -28,7 +28,7 @@ from app.services.teacher_responses_service import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-client = OpenAI(api_key=os.environ["API_KEY"])
+client = OpenAI(api_key=(os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or ""))
 
 
 class ResponsesRequest(BaseModel):

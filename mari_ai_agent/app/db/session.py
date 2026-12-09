@@ -11,11 +11,8 @@ def get_db() -> Generator[Session, None, None]:
     """
     Dependency to get database session
     """
-    session = db_manager.get_session()
-    try:
+    with db_manager.get_session() as session:
         yield session
-    finally:
-        session.close()
 
 # Alias for compatibility
 get_db_session = get_db

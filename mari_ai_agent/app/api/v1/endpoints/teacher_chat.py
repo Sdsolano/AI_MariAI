@@ -10,6 +10,7 @@ Hybrid:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 
 from app.services import teacher_context_service as teacher_ctx
 from app.services import teacher_sql_service as teacher_sql
+from app.copilot import agent as copilot_agent
 from app.services.document_extract_service import extract_text_from_upload
 from app.services.rag_service import RAGService
 from app.services.support_material_pdf_service import (
@@ -33,7 +35,7 @@ from app.services.support_material_pdf_service import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-client = OpenAI(api_key=os.environ["API_KEY"])
+client = OpenAI(api_key=(os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or ""))
 rag_service = RAGService()
 
 DATABASE_FILE = "teacher_chat_history.db"
@@ -98,8 +100,10 @@ Si preguntan por un alumno concreto y no usas get_student_detail ni SQL, NO diga
 "notas de Educación Artística" es una ASIGNATURA (usa el JSON), no un estudiante.
 
 MATERIAL DE APOYO (refuerzo / taller / recursos de una actividad):
-1. Sin MATERIAL_ORIGINAL_ADJUNTADO: SOLO pide que adjunte el documento original (PDF/DOCX/PPTX/guía).
-   Prohibido inventar talleres, ejercicios, claves o lecturas genéricas.
+1. Sin MATERIAL_ORIGINAL_ADJUNTADO: si el docente pide preparar una guía/actividad,
+   usa prepare_activity_plan para un BORRADOR editable (sujeto a su validación).
+   No afirmes que existe un documento institucional que no tienes.
+   Prohibido inventar claves de respuestas o lecturas como si fueran del documento original.
    Prohibido rellenar con search_academic_resources si no hay documento adjunto.
 2. Con MATERIAL_ORIGINAL_ADJUNTADO: adapta el apoyo a ESE texto (puedes complementar con RAG).
 3. Con material original, entrega algo accionable en Markdown claro:
@@ -109,14 +113,28 @@ MATERIAL DE APOYO (refuerzo / taller / recursos de una actividad):
    - Lectura breve del concepto
 4. Indica uso en clase (≈15–20 min) y como tarea.
 5. El sistema convertirá tu respuesta a PDF descargable: usa títulos ## / ### y listas.
+
+REPROBADOS + METODOLOGÍA ([ANALISIS_REPROBADOS_METODOLOGIA] o pregunta similar):
+Usa el JSON de actividades del contexto (reprobados, pct_reprobados, promedio, nota_min/max).
+Umbral default: nota < 3.0 (o umbral_reprobacion del contexto).
+Estructura OBLIGATORIA:
+## 1. Reprobados por actividad — cantidades exactas del JSON; no inventes cifras.
+## 2. Metodología de calificación observada — hipótesis a partir de nombres de
+   actividades y distribución (muchos reprobados / rango estrecho o amplio /
+   una sola prueba vs varias). Di claramente qué es inferencia.
+## 3. Metodologías recomendadas para mejorar — 3–5 acciones concretas
+   (evaluación formativa, rúbricas, andamiaje, recuperación oportuna, feedback,
+   práctica espaciada, coevaluación, etc.) ligadas a las actividades con más reprobados.
+Prohibido inventar conteos que no estén en el JSON/contexto.
 """
 
 TEACHER_FUNCTION_DEFINITIONS = [
     {
         "name": "get_students_needing_attention",
         "description": (
-            "Detalle: estudiantes del docente con promedio bajo el umbral. "
-            "Usar solo si preguntan por alumnos en riesgo / que necesitan atención."
+            "Detalle: estudiantes del docente con promedio ESTRICTAMENTE menor al umbral. "
+            "Usar solo si preguntan por alumnos en riesgo / que necesitan atención. "
+            "Default threshold=3.0. Nunca incluyas promedios ≥ umbral."
         ),
         "parameters": {
             "type": "object",
@@ -125,7 +143,10 @@ TEACHER_FUNCTION_DEFINITIONS = [
                     "type": "string",
                     "description": "Filtro opcional, ej. '5°A Matematicas'",
                 },
-                "threshold": {"type": "number"},
+                "threshold": {
+                    "type": "number",
+                    "description": "Umbral exclusivo (promedio < threshold). Default 3.0.",
+                },
                 "limit": {"type": "integer"},
             },
             "required": [],
@@ -237,6 +258,11 @@ class TeacherChatResponse(BaseModel):
     snapshot_counts: Optional[Dict[str, int]] = None
     charts: Optional[List[Dict[str, Any]]] = None
     attachment: Optional[Dict[str, Any]] = None
+    options: Optional[List[str]] = None
+    evidence: Optional[List[Dict[str, Any]]] = None
+    proposed_action: Optional[Dict[str, Any]] = None
+    context_limits: Optional[List[str]] = None
+    activity_cards: Optional[List[Dict[str, Any]]] = None
     timestamp: str
     confidence: Optional[float] = None
 
@@ -585,12 +611,24 @@ def format_attention_answer(rows: List[Dict[str, Any]], meta: Optional[Dict[str,
             "No encontré estudiantes por debajo del umbral en tus asignaturas "
             "con los filtros indicados."
         )
+    umbral = float(rows[0].get("umbral") or 3.0)
+    # Strict: drop anyone at/above threshold before rendering
+    strict = [
+        r
+        for r in rows
+        if r.get("promedio") is not None and float(r["promedio"]) < umbral
+    ]
+    if not strict:
+        return (
+            f"No encontré estudiantes con promedio menor a {umbral:g} "
+            "en tus asignaturas con los filtros indicados."
+        )
     lines = [
-        f"Estudiantes que necesitan atención (promedio bajo umbral "
-        f"{rows[0].get('umbral', 3.5)}), ordenados del más bajo al más alto:",
+        f"Estudiantes que necesitan atención (promedio menor a "
+        f"{umbral:g}), ordenados del más bajo al más alto:",
         "",
     ]
-    for i, r in enumerate(rows, 1):
+    for i, r in enumerate(strict, 1):
         lines.append(
             f"{i}. {r.get('estudiante')} — {r.get('asignatura')} "
             f"{r.get('grupo')} — promedio {r.get('promedio')} "
@@ -599,7 +637,7 @@ def format_attention_answer(rows: List[Dict[str, Any]], meta: Optional[Dict[str,
     if meta and meta.get("total_filtrado"):
         lines.append("")
         lines.append(
-            f"Mostrando {len(rows)} de {meta.get('total_filtrado')} coincidencias."
+            f"Mostrando {len(strict)} de {meta.get('total_filtrado')} coincidencias."
         )
     return "\n".join(lines)
 
@@ -784,6 +822,7 @@ async def execute_teacher_tool(
     db_url: str,
     iddocente: int,
     user_message: str = "",
+    period_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     try:
         args = json.loads(arguments) if arguments else {}
@@ -802,14 +841,14 @@ async def execute_teacher_tool(
             threshold = args.get("threshold")
             if threshold is None:
                 threshold = teacher_ctx.extract_attention_threshold(
-                    user_message or "", default=3.5
+                    user_message or "", default=3.0
                 )
             else:
                 try:
                     threshold = float(threshold)
                 except (TypeError, ValueError):
                     threshold = teacher_ctx.extract_attention_threshold(
-                        user_message or "", default=3.5
+                        user_message or "", default=3.0
                     )
             payload = await teacher_ctx.get_students_needing_attention(
                 iddocente,
@@ -817,6 +856,7 @@ async def execute_teacher_tool(
                 threshold=float(threshold),
                 limit=int(args.get("limit", 15)),
                 consulta=consulta,
+                period_id=period_id,
             )
             rows = payload.get("result") or []
             return {
@@ -1119,6 +1159,111 @@ async def chat_with_mao(http_request: Request):
             snapshot.get("conteos"),
         )
 
+        # Institutional grounding for the agent (POA/malla/SIE/PEI + alerts).
+        req_ctx = request.context or {}
+        institution_id = str(
+            req_ctx.get("institution_id") or req_ctx.get("institucion") or "default"
+        )
+        period_id = req_ctx.get("period_id") or req_ctx.get("idperiodo")
+        try:
+            period_id = int(period_id) if period_id is not None else None
+        except (TypeError, ValueError):
+            period_id = None
+        agent_context: Dict[str, Any] = {}
+        try:
+            with copilot_agent.session(request.db_url) as copilot_db:
+                agent_context = copilot_agent.build_context(
+                    copilot_db,
+                    iddocente=iddocente,
+                    institution_id=institution_id,
+                    period_id=period_id,
+                    refresh_recommendations=not load_history(
+                        iddocente, conversation_id, limit=1
+                    ),
+                )
+        except Exception as exc:
+            logger.warning("Copilot context unavailable: %s", exc)
+
+        # Concrete approval flow: if the previous turn produced a preview and the
+        # teacher confirms now, execute THAT preview (not a new LLM guess).
+        try:
+            pending_response = copilot_agent.resolve_pending(
+                db_url=request.db_url,
+                institution_id=institution_id,
+                iddocente=iddocente,
+                conversation_id=conversation_id,
+                message=request.message,
+                actor=str(req_ctx.get("role") or "docente"),
+            )
+        except Exception as exc:
+            logger.warning("Pending action resolution failed: %s", exc)
+            pending_response = None
+        if pending_response is not None:
+            save_message(iddocente, conversation_id, "user", request.message)
+            save_message(iddocente, conversation_id, "assistant", pending_response["response"])
+            trim_history(iddocente, conversation_id, max_size=MAX_MESSAGES)
+            return TeacherChatResponse(
+                response=pending_response["response"],
+                user_id=request.user_id,
+                conversation_id=conversation_id,
+                function_calls_made=[pending_response["tool"]],
+                snapshot_counts=snapshot.get("conteos"),
+                charts=None,
+                options=pending_response.get("options"),
+                evidence=pending_response.get("evidence"),
+                proposed_action=None,
+                context_limits=(
+                    (agent_context.get("institucion") or {}).get("limites")
+                    if agent_context
+                    else None
+                ),
+                timestamp=datetime.now().isoformat(),
+                confidence=0.99,
+            )
+
+        # Ayuda institucional determinística (malla, SIE, PEI, actividad crítica,
+        # plantillas). Evita que el LLM omita secciones.
+        if re.search(
+            r"ayuda con (la )?malla|ayuda institucional|malla.*sie.*pei|"
+            r"revisar malla|ayuda con malla",
+            request.message or "",
+            re.IGNORECASE,
+        ):
+            with copilot_agent.session(request.db_url) as cop_db:
+                help_result = copilot_agent.build_institutional_help(
+                    cop_db,
+                    iddocente=iddocente,
+                    institution_id=institution_id,
+                    period_id=(
+                        period_id
+                        or (agent_context.get("periodo") or {}).get("id")
+                    ),
+                )
+            save_message(iddocente, conversation_id, "user", request.message)
+            save_message(iddocente, conversation_id, "assistant", help_result["message"])
+            trim_history(iddocente, conversation_id, max_size=MAX_MESSAGES)
+            return TeacherChatResponse(
+                response=help_result["message"],
+                user_id=request.user_id,
+                conversation_id=conversation_id,
+                function_calls_made=["institutional_help"],
+                snapshot_counts=snapshot.get("conteos"),
+                charts=None,
+                options=help_result.get("options"),
+                evidence=[
+                    {
+                        "tool": "institutional_help",
+                        "result": {
+                            "period": help_result.get("period"),
+                            "limits": help_result.get("limits"),
+                        },
+                    }
+                ],
+                context_limits=help_result.get("limits"),
+                timestamp=datetime.now().isoformat(),
+                confidence=0.99,
+            )
+
         lookup = teacher_ctx.lookup_snapshot(snapshot, request.message)
         lookup_json = (
             json.dumps(lookup, ensure_ascii=False, default=str) if lookup else None
@@ -1149,6 +1294,7 @@ async def chat_with_mao(http_request: Request):
 
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": TEACHER_ASSISTANT_PROMPT},
+            {"role": "system", "content": copilot_agent.AGENT_SYSTEM_PROMPT},
             {
                 "role": "system",
                 "content": (
@@ -1158,6 +1304,45 @@ async def chat_with_mao(http_request: Request):
                 ),
             },
         ]
+        if agent_context:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "CONTEXTO_AGENTE (documentos institucionales, alertas y "
+                        "cobertura; evidencia verificable). No inventes fuera de "
+                        "aquí; si falta un documento, dilo y ofrece cómo obtenerlo.\n"
+                        + json.dumps(agent_context, ensure_ascii=False, default=str)
+                    ),
+                }
+            )
+            alerts_summary = (agent_context.get("alertas") or {}).get("resumen") or []
+            if alerts_summary:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "ALERTAS_ACTIVAS (incluye todas las relevantes en tu "
+                            "respuesta; si hay evaluacion_sobrecargada, menciona "
+                            "fechas, grupo y cantidad de actividades; si hay "
+                            "estudiantes en riesgo y notas bajas, sepáralos):\n"
+                            + json.dumps(alerts_summary, ensure_ascii=False, default=str)
+                        ),
+                    }
+                )
+            priority = agent_context.get("prioridad_actual")
+            if priority:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "PRIORIDAD_ACTUAL (obligatoria cuando el docente pregunte "
+                            "qué atender, qué hacer hoy, prioridades o pendientes). "
+                            "Empieza por esto y usa su evidencia; no respondas que no "
+                            f"hay información: {json.dumps(priority, ensure_ascii=False, default=str)}"
+                        ),
+                    }
+                )
 
         # Con documento adjunto: priorizar material original (saltar shortcuts de BD)
         skip_db_shortcuts = bool(document_text)
@@ -1166,6 +1351,11 @@ async def chat_with_mao(http_request: Request):
         if (
             not document_text
             and teacher_ctx.is_material_support_request(request.message)
+            and not re.search(
+                r"bajo rendimiento|reprobados|notas bajas|actividad",
+                request.message or "",
+                re.IGNORECASE,
+            )
         ):
             ask = teacher_ctx.ASK_ORIGINAL_MATERIAL_MSG
             save_message(iddocente, conversation_id, "user", request.message)
@@ -1182,7 +1372,16 @@ async def chat_with_mao(http_request: Request):
                 confidence=0.99,
             )
 
-        if not skip_db_shortcuts and lookup and lookup.get("tipo") == "asignaturas":
+        if (
+            not skip_db_shortcuts
+            and lookup
+            and lookup.get("tipo") == "asignaturas"
+            and not re.search(
+                r"promedio|resumen|detalle|materia|estudiantes",
+                request.message or "",
+                re.IGNORECASE,
+            )
+        ):
             final_content = format_subjects_answer(lookup.get("filas") or [])
             save_message(iddocente, conversation_id, "user", request.message)
             save_message(iddocente, conversation_id, "assistant", final_content)
@@ -1573,6 +1772,11 @@ async def chat_with_mao(http_request: Request):
                 function_calls_made=["get_student_detail"],
                 snapshot_counts=snapshot.get("conteos"),
                 charts=charts or None,
+                options=[
+                    "Preparar plan de mejoramiento",
+                    "Ver evidencias",
+                    "Más tarde",
+                ],
                 timestamp=datetime.now().isoformat(),
                 confidence=0.98 if rows else 0.9,
             )
@@ -1609,9 +1813,16 @@ async def chat_with_mao(http_request: Request):
 
         openai_tools = [
             {"type": "function", "function": func}
-            for func in TEACHER_FUNCTION_DEFINITIONS
+            for func in (
+                TEACHER_FUNCTION_DEFINITIONS
+                + copilot_agent.COPILOT_TOOL_DEFINITIONS
+            )
         ]
         function_calls_made: List[str] = []
+        proposed_action: Optional[Dict[str, Any]] = None
+        agent_evidence: List[Dict[str, Any]] = []
+        agent_attachment: Optional[Dict[str, Any]] = None
+        agent_activity_cards: List[Dict[str, Any]] = []
         final_content = ""
         charts: List[Dict[str, Any]] = []
         last_structured: Optional[Tuple[str, Dict[str, Any]]] = None
@@ -1631,12 +1842,217 @@ async def chat_with_mao(http_request: Request):
         material_with_doc = bool(document_text) and teacher_ctx.is_material_support_request(
             request.message
         )
+        # "Prepárame una guía/rúbrica/actividad" must produce an actionable draft,
+        # but only once the subject is identifiable; otherwise the agent asks for
+        # the missing data instead of inventing a subject.
+        plan_intent = bool(
+            re.search(
+                r"\b(prep[áa]ra(me)?|preparar|crea(r)?|dise[ñn]a(r)?|gu[ií]a|"
+                r"r[uú]brica|secuencia did[áa]ctica|planeaci[óo]n de (clase|actividad))\b",
+                request.message or "",
+                re.IGNORECASE,
+            )
+        )
+        known_subjects = [
+            teacher_ctx.fold(str(s)) for s in (agent_context.get("asignaturas") or [])
+        ]
+        msg_folded = teacher_ctx.fold(request.message or "")
+        mentioned_subject = any(
+            s and s in msg_folded for s in known_subjects
+        )
+        wants_plan = plan_intent and not document_text and mentioned_subject
+        if plan_intent and not mentioned_subject and not document_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "FALTA_ASIGNATURA: el docente pidió una guía/actividad pero "
+                        "no indicó una asignatura que tú tengas. Pregunta cuál de sus "
+                        "asignaturas usar y ofrece opciones; no inventes la asignatura."
+                    ),
+                }
+            )
+
+        # Deterministic intent routing: when the request clearly maps to a
+        # copilot capability, force that tool instead of relying on the LLM.
+        forced_tool: Optional[str] = "prepare_activity_plan" if wants_plan else None
+        forced_hint: Optional[str] = None
+        msg_raw = request.message or ""
+        msg_fold = teacher_ctx.fold(msg_raw)
+
+        def _has(pattern: str) -> bool:
+            return bool(re.search(pattern, msg_fold, re.IGNORECASE))
+
+        student_name_pre = teacher_ctx.extract_student_name(msg_raw)
+        if student_name_pre is None:
+            m_pre = re.search(
+                r"(?:para|estudiante|alumno|de)\s+"
+                r"([A-ZÁÉÍÓÚÜÑ][\wÁÉÍÓÚÜÑáéíóúüñ]+"
+                r"(?:\s+[A-ZÁÉÍÓÚÜÑ][\wÁÉÍÓÚÜÑáéíóúüñ]+){0,3})",
+                msg_raw,
+            )
+            student_name_pre = m_pre.group(1) if m_pre else None
+
+        if forced_tool is None:
+            if _has(r"plan de mejoramiento|\bpdm\b") and student_name_pre:
+                forced_tool = "prepare_student_pdm"
+                forced_hint = (
+                    f'USA prepare_student_pdm con student_ref="{student_name_pre}". '
+                    "Analiza el promedio por materia del periodo vigente y prioriza "
+                    "las materias con bajo rendimiento."
+                )
+            elif _has(r"material de apoyo") and _has(
+                r"bajo rendimiento|reprobados|notas bajas|actividad"
+            ):
+                forced_tool = "prepare_support_material"
+            elif _has(r"plantilla|diligencia|llena|completa|rellena") and agent_context:
+                wants_fill = _has(r"diligencia|llena|completa|rellena")
+                matched_tpl = None
+                for tpl in agent_context.get("plantillas") or []:
+                    toks = re.findall(r"[a-z0-9]{4,}", teacher_ctx.fold(tpl.get("name", "")))
+                    if toks and sum(1 for tok in toks if tok in msg_fold) >= max(1, len(toks) - 1):
+                        matched_tpl = tpl
+                        break
+                if wants_fill and matched_tpl:
+                    forced_tool = "fill_template_draft"
+                    forced_hint = (
+                        f"USA fill_template_draft con template_id={matched_tpl['id']}. "
+                        "Completa values con lo que el docente indicó y deja vacío lo "
+                        "que falte; no inventes datos personales."
+                    )
+                else:
+                    forced_tool = "list_templates"
+            elif _has(r"documentos?|documento institucional|cargad|poa|calendario"):
+                forced_tool = "get_institutional_context"
+            elif _has(r"\bpei\b|alinea"):
+                if _has(r"alinea|cumple|actividad|guia|rubrica"):
+                    forced_tool = "align_with_pei"
+                    forced_hint = (
+                        f'USA align_with_pei con activity_text="{msg_raw}".'
+                    )
+                else:
+                    forced_tool = "get_institutional_context"
+            elif _has(r"\bsie\b|ponderaci|regla"):
+                forced_tool = "get_sie_rules"
+                forced_hint = (
+                    "USA get_sie_rules. Si no hay datos concretos, explica que no es "
+                    "evaluable y pide las ponderaciones; no declares cumplimiento."
+                )
+            elif _has(r"evolucion|comparar periodos|comparacion de periodos|periodos anteriores|ultimos periodos|tendencia"):
+                forced_tool = "compare_periods"
+            elif _has(r"materia|asignatura|por materia|cada materia|resumen.*materia"):
+                forced_tool = "get_subject_summary"
+            elif _has(r"periodo vigente|ultimo periodo|analiza el periodo|analisis del periodo|periodo mas reciente"):
+                forced_tool = "analyze_period"
+            elif _has(r"sobrecarga|muchas actividades|varias evaluaciones|varias actividades|mismas fechas|mismo dia|evaluaciones.*misma fecha|dias con (muchas|varias)"):
+                forced_tool = "get_proactive_recommendations"
+            elif _has(r"malla|cobertura|curr[ií]cul"):
+                forced_tool = "get_curriculum_coverage"
+            elif _has(r"analiza|resultados|como sali[oó]|distribuci[oó]n|rendimiento"):
+                forced_tool = "analyze_activity"
+                forced_hint = f'USA analyze_activity con actividad="{msg_raw}".'
+            elif _has(r"estrategia|instrumentos de evaluacion|variedad de evaluacion|metodologias de evaluacion"):
+                forced_tool = "get_strategy_report"
+            elif _has(r"competencia|dificultad recurrente|aprendizajes previos"):
+                forced_tool = "get_competency_gaps"
+            elif _has(r"faltan notas|bajo rendimiento|nota debil|rendimiento a la baja|reprobados|metodolog"):
+                forced_tool = "get_learning_alerts"
+            elif _has(r"material de apoyo.*(bajo rendimiento|reprobados|notas bajas|actividad)|actividades con (bajo rendimiento|reprobados)|material.*reprobados"):
+                forced_tool = "prepare_support_material"
+            elif _has(r"reprobad|nivel bajo|no aprob|variacion|equilibrio|efectividad.*pdm|calidad.*registro|registros.*calidad|retroaliment|asistencia|convivencia|acompan|reconoc"):
+                forced_tool = "get_coordination_report"
+                if _has(r"reprobad|nivel bajo|no aprob"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con "
+                        "indicators.reprobation: separa nivel bajo, no aprobación "
+                        "de asignatura y reprobación anual; indica cuáles son "
+                        "provisionales o no evaluables."
+                    )
+                elif _has(r"acompan"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con "
+                        "teacher_support.needs y teacher_support.workshop; aclara "
+                        "que no es una calificación del desempeño laboral."
+                    )
+                elif _has(r"convivencia|asistencia"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con "
+                        "indicators.convivencia e indicators.attendance; separa "
+                        "falta de registro de ausencia real."
+                    )
+                elif _has(r"calidad.*registro|registros.*calidad"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con record_quality "
+                        "(actividades sin competencia, resultados pendientes) y "
+                        "aclaraciones sobre datos faltantes."
+                    )
+                elif _has(r"reconoc|mejora"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con recognition "
+                        "(evolución e improvements); no atribuyas causalidad."
+                    )
+                elif _has(r"efectividad.*pdm"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con "
+                        "pdm_effectiveness; no concluyas causalidad."
+                    )
+                elif _has(r"variacion|equilibrio"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con variation y "
+                        "balance; no construyas rankings de docentes."
+                    )
+                elif _has(r"retroaliment"):
+                    forced_hint = (
+                        "USA get_coordination_report. Responde con feedback; la "
+                        "ausencia de registro no prueba ausencia real."
+                    )
+            else:
+                student_name = teacher_ctx.extract_student_name(msg_raw)
+                if student_name is None:
+                    m_name = re.search(
+                        r"(?:para|estudiante|alumno|de)\s+"
+                        r"([A-ZÁÉÍÓÚÜÑ][\wÁÉÍÓÚÜÑáéíóúüñ]+"
+                        r"(?:\s+[A-ZÁÉÍÓÚÜÑ][\wÁÉÍÓÚÜÑáéíóúüñ]+){0,3})",
+                        msg_raw,
+                    )
+                    student_name = m_name.group(1) if m_name else None
+                if student_name is None:
+                    m_caps = re.search(
+                        r"([A-ZÁÉÍÓÚÜÑ]{2,}"
+                        r"(?:\s+[A-ZÁÉÍÓÚÜÑ]{2,}){0,3})",
+                        msg_raw,
+                    )
+                    if m_caps and m_caps.group(1).strip().lower() not in {
+                        "pdm", "sie", "pei", "docx", "xlsx", "pdf",
+                    }:
+                        student_name = m_caps.group(1)
+                if _has(r"plan de mejoramiento|\bpdm\b") and student_name:
+                    forced_tool = "prepare_student_pdm"
+                    forced_hint = (
+                        f'USA prepare_student_pdm con student_ref="{student_name}". '
+                        "Analiza el promedio por materia del periodo vigente y "
+                        "prioriza las materias con bajo rendimiento."
+                    )
+                elif student_name:
+                    forced_tool = "get_student_detail"
+                    forced_hint = (
+                        f'USA get_student_detail con nombre="{student_name}". '
+                        "Luego propone el apoyo o PDM si corresponde."
+                    )
+
+        if forced_hint:
+            messages.append({"role": "system", "content": forced_hint})
         # Con material original, permitir respuesta más larga (irá a PDF)
         token_budget = 1800 if material_with_doc else (1200 if force_sql else 900)
 
         for round_idx in range(MAX_TOOL_ROUNDS):
             choice: Any = "auto"
-            if force_sql and round_idx == 0 and not function_calls_made:
+            if forced_tool and round_idx == 0 and not function_calls_made:
+                choice = {
+                    "type": "function",
+                    "function": {"name": forced_tool},
+                }
+            elif force_sql and round_idx == 0 and not function_calls_made:
                 choice = "required"
             # Con documento de apoyo no hace falta tools de BD
             tools_arg = None if material_with_doc else openai_tools
@@ -1662,14 +2078,81 @@ async def chat_with_mao(http_request: Request):
             for tool_call in assistant_message.tool_calls:
                 function_name = tool_call.function.name
                 function_args = tool_call.function.arguments or "{}"
-                function_result = await execute_teacher_tool(
-                    function_name,
-                    function_args,
-                    request.db_url,
-                    iddocente,
-                    user_message=request.message,
-                )
+                copilot_names = {
+                    f["name"] for f in copilot_agent.COPILOT_TOOL_DEFINITIONS
+                }
+                if function_name in copilot_names:
+                    try:
+                        parsed_args = json.loads(function_args) if function_args else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    function_result = await asyncio.to_thread(
+                        copilot_agent.execute_tool,
+                        function_name,
+                        parsed_args,
+                        db_url=request.db_url,
+                        iddocente=iddocente,
+                        institution_id=institution_id,
+                        period_id=period_id,
+                        role=str(req_ctx.get("role") or "docente"),
+                        user_message=request.message,
+                    )
+                else:
+                    function_result = await execute_teacher_tool(
+                        function_name,
+                        function_args,
+                        request.db_url,
+                        iddocente,
+                        user_message=request.message,
+                        period_id=(
+                            period_id
+                            or (agent_context.get("periodo") or {}).get("id")
+                        ),
+                    )
                 function_calls_made.append(function_name)
+                if isinstance(function_result, dict) and function_result.get("activity_cards"):
+                    agent_activity_cards = function_result["activity_cards"]
+                if isinstance(function_result, dict) and function_result.get("content_base64"):
+                    fname = str(function_result.get("filename") or "documento")
+                    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+                    mime = {
+                        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "pdf": "application/pdf",
+                    }.get(ext, "application/octet-stream")
+                    agent_attachment = {
+                        "filename": fname,
+                        "mime_type": mime,
+                        "content_base64": function_result["content_base64"],
+                        "size_bytes": len(function_result["content_base64"]),
+                    }
+                    function_result = copilot_agent._strip_base64(function_result)
+                if function_name in copilot_names:
+                    agent_evidence.append(
+                        {"tool": function_name, "result": copilot_agent._strip_base64(function_result) if isinstance(function_result, dict) else function_result}
+                    )
+                if isinstance(function_result, dict) and (
+                    function_result.get("requires_approval")
+                    or function_result.get("approval_required")
+                ):
+                    pending_args = (
+                        function_result.get("proposed_args")
+                        or (parsed_args if function_name in copilot_names else {})
+                    )
+                    proposed_action = {
+                        "tool": function_name,
+                        "args": pending_args,
+                        "result": function_result,
+                    }
+                    if function_name in copilot_names:
+                        copilot_agent.save_pending_action(
+                            db_url=request.db_url,
+                            institution_id=institution_id,
+                            iddocente=iddocente,
+                            conversation_id=conversation_id,
+                            tool=function_name,
+                            args=pending_args,
+                        )
                 logger.info(
                     "Mao tool round=%s name=%s count=%s",
                     round_idx + 1,
@@ -1766,6 +2249,91 @@ async def chat_with_mao(http_request: Request):
         save_message(iddocente, conversation_id, "assistant", final_content)
         trim_history(iddocente, conversation_id, max_size=MAX_MESSAGES)
 
+        response_options = copilot_agent._extract_options(final_content)
+        if (
+            not response_options
+            and plan_intent
+            and not mentioned_subject
+            and not document_text
+        ):
+            response_options = list(
+                (agent_context.get("asignaturas") or [])[:3]
+            ) + ["Otro"]
+        called = set(function_calls_made or [])
+        if not response_options and (
+            "get_student_detail" in called or forced_tool == "get_student_detail"
+        ):
+            response_options = [
+                "Preparar plan de mejoramiento",
+                "Ver evidencias",
+                "Más tarde",
+            ]
+        if not response_options and (
+            "prepare_pdm" in called or forced_tool == "prepare_pdm"
+        ):
+            response_options = ["Confirmar PDM", "Ajustar", "Cancelar"]
+        if not response_options:
+            tool_for_options = forced_tool
+            if tool_for_options is None:
+                for candidate in (
+                    "fill_template_draft", "list_templates", "align_with_pei",
+                    "get_sie_rules", "get_curriculum_coverage", "analyze_activity",
+                    "analyze_period", "compare_periods",
+                    "get_subject_summary", "get_learning_alerts",
+                    "prepare_student_pdm", "prepare_support_material",
+                    "get_proactive_recommendations", "get_strategy_report",
+                    "get_competency_gaps", "get_institutional_context",
+                    "get_coordination_report",
+                ):
+                    if candidate in called:
+                        tool_for_options = candidate
+                        break
+            response_options = {
+                "fill_template_draft": ["Descargar", "Guardar", "Ajustar"],
+                "list_templates": ["Ver plantilla", "Diligenciar", "Otra plantilla"],
+                "align_with_pei": ["Revisar criterios", "Ajustar actividad", "Ver PEI"],
+                "get_sie_rules": ["Verificar con datos", "Ver documentos", "Más tarde"],
+                "get_curriculum_coverage": [
+                    "Confirmar tema", "Organizar secuencia", "Ver evidencias"
+                ],
+                "analyze_activity": [
+                    "Revisar instrumento", "Preparar refuerzo", "Ver resultados"
+                ],
+                "analyze_period": [
+                    "Ver periodo", "Preparar refuerzo", "Ver planilla"
+                ],
+                "get_subject_summary": [
+                    "Ver materias", "Analizar periodo", "Ver planilla"
+                ],
+                "get_learning_alerts": [
+                    "Ver reprobados y metodologías", "Ver planilla", "Más tarde"
+                ],
+                "prepare_student_pdm": [
+                    "Confirmar PDM", "Ajustar", "Cancelar"
+                ],
+                "prepare_support_material": [
+                    "Descargar material", "Ajustar", "Más tarde"
+                ],
+                "compare_periods": [
+                    "Ver evolución", "Analizar periodo", "Ver planilla"
+                ],
+                "get_proactive_recommendations": [
+                    "Ver agenda", "Proponer alternativas", "Mantener fechas"
+                ],
+                "get_strategy_report": [
+                    "Ver variedad", "Preparar taller", "Ver planilla"
+                ],
+                "get_competency_gaps": [
+                    "Ver competencias", "Preparar apoyo", "Ver planilla"
+                ],
+                "get_institutional_context": [
+                    "Ver POA", "Ver SIE", "Ver PEI"
+                ],
+                "get_coordination_report": [
+                    "Ver detalle", "Preparar acción", "Más tarde"
+                ],
+            }.get(tool_for_options or "", [])
+
         return TeacherChatResponse(
             response=final_content,
             user_id=request.user_id,
@@ -1773,7 +2341,16 @@ async def chat_with_mao(http_request: Request):
             function_calls_made=function_calls_made,
             snapshot_counts=snapshot.get("conteos"),
             charts=charts or None,
-            attachment=attachment,
+            attachment=attachment or agent_attachment,
+            options=response_options or None,
+            evidence=agent_evidence or None,
+            proposed_action=proposed_action,
+            context_limits=(
+                (agent_context.get("institucion") or {}).get("limites")
+                if agent_context
+                else None
+            ),
+            activity_cards=agent_activity_cards or None,
             timestamp=datetime.now().isoformat(),
             confidence=0.95,
         )
@@ -1786,15 +2363,61 @@ async def chat_with_mao(http_request: Request):
         )
 
 
+class TeacherProactiveRequest(BaseModel):
+    user_id: str
+    db_url: str
+    conversation_id: Optional[str] = None
+    context: Optional[Dict[str, Any]] = {}
+
+
+@router.post("/proactive")
+async def teacher_proactive(request: TeacherProactiveRequest):
+    """MariAI inicia la conversación al entrar a la planilla."""
+    try:
+        iddocente = int(request.user_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="user_id debe ser iddocente")
+    teacher_info = await teacher_ctx.get_teacher_info(iddocente, request.db_url)
+    if not teacher_info:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No se encontró docente activo con id={iddocente}",
+        )
+    req_ctx = request.context or {}
+    institution_id = str(
+        req_ctx.get("institution_id") or req_ctx.get("institucion") or "default"
+    )
+    period_id = req_ctx.get("period_id") or req_ctx.get("idperiodo")
+    try:
+        period_id = int(period_id) if period_id is not None else None
+    except (TypeError, ValueError):
+        period_id = None
+    conversation_id = request.conversation_id or f"teacher:{request.db_url}"
+    result = await copilot_agent.start_session(
+        client=client,
+        db_url=request.db_url,
+        iddocente=iddocente,
+        institution_id=institution_id,
+        period_id=period_id,
+        role=str(req_ctx.get("role") or "docente"),
+    )
+    save_message(iddocente, conversation_id, "assistant", result["message"])
+    result["conversation_id"] = conversation_id
+    result["user_id"] = str(iddocente)
+    return result
+
+
 @router.get("/health")
 async def teacher_chat_health():
     return {
         "status": "operational",
         "service": "Mao Teacher Chat (hybrid snapshot)",
         "model": "gpt-4o-mini",
-        "mode": "snapshot_injected + multi_round_tools + optional_document",
+        "mode": "agentic_copilot: institutional_context + proactive + tools + optional_document",
         "max_tool_rounds": MAX_TOOL_ROUNDS,
         "detail_functions": [f["name"] for f in TEACHER_FUNCTION_DEFINITIONS],
+        "copilot_tools": [f["name"] for f in copilot_agent.COPILOT_TOOL_DEFINITIONS],
+        "proactive_endpoint": "/api/v1/chat/teacher/proactive",
         "timestamp": datetime.now().isoformat(),
     }
 
