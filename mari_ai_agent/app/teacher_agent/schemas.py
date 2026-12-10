@@ -170,14 +170,23 @@ class PlanCreate(ActorFields):
 class PlanPrepare(ActorFields):
     iddocente: int
     db_url: str
-    student_ref: str
+    student_ref: Optional[str] = None
+    idestumatricula: Optional[int] = None
     period_id: Optional[int] = None
+    focus_activity_id: Optional[int] = None
+    evaluation_example: Optional[str] = None
 
 
 class PlanReview(ActorFields):
     action: str
     note: Optional[str] = None
     evidence_id: Optional[int] = None
+
+
+class PlanShare(ActorFields):
+    channel: str = "familia"
+    recipient: Optional[str] = None
+    approve: bool = False
 
 
 class ChatRequest(ActorFields):

@@ -867,3 +867,260 @@ def generate_sequence_content(pack: Dict[str, Any]) -> Dict[str, Any]:
         out["student_version"] = student
     out["generation"] = generated.get("generation") or {"mode": "openai"}
     return out
+
+
+REVISION_PROMPTS = {
+    "add_visual": (
+        "Reescribe la clase para que el docente tenga apoyos visuales ejecutables: "
+        "qué dibujar/escribir en el tablero (esquemas, tablas, flechas), "
+        "materiales concretos (cartulina, reglas, imágenes impresas) y "
+        "en «supports» describe el organizador visual paso a paso. "
+        "No digas solo «usar imágenes»: especifica el dibujo y cuándo mostrarlo."
+    ),
+    "change_difficulty": (
+        "Reescribe los problemas, consignas y andamiaje según el nivel pedido. "
+        "Si es más fácil: números más simples, pistas, ejemplo resuelto previo y "
+        "menos pasos. Si es más difícil: datos compuestos, reto extra y menos pistas. "
+        "Mantén el mismo tema, curso y duración total."
+    ),
+    "adaptar_imprimir": (
+        "Adapta la guía para imprimir y usar sin internet: elimina dependencias "
+        "digitales, deja consignas listas para hoja impresa, separa claramente "
+        "la versión del estudiante (solo enunciados) y la del docente (clave). "
+        "En «supports» indica recortes/anexos imprimibles. Marca en teacher_notes "
+        "que es versión printable."
+    ),
+    "edit": (
+        "Aplica exactamente las ediciones pedidas por el docente sobre la secuencia "
+        "actual. Conserva lo que no pidió cambiar. Mantén JSON válido y 5 momentos."
+    ),
+}
+
+
+def _fallback_revise(
+    content: Dict[str, Any], *, kind: str, payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Transformación local si OpenAI no está disponible."""
+    out = json.loads(json.dumps(content or {}))
+    sequence = list(out.get("sequence") or [])
+    payload = payload or {}
+    notes = list(out.get("teacher_notes") or [])
+    student = dict(out.get("student_version") or {})
+
+    if kind == "add_visual":
+        out["supports"] = (
+            "Organizador visual en tablero: 1) título del tema, 2) esquema de 3 "
+            "cajas (dato → procedimiento → conclusión), 3) ejemplo resuelto con "
+            "flechas, 4) checklist de cierre para que el estudiante lo copie."
+        )
+        for step in sequence:
+            mats = list(step.get("materiales") or [])
+            for item in ("tablero con esquema", "marcadores de color", "hoja de apoyo visual"):
+                if item not in mats:
+                    mats.append(item)
+            step["materiales"] = mats
+            hacer = list(step.get("hacer") or [])
+            visual_action = (
+                "Dibuja/escribe en el tablero el esquema del momento y pide que "
+                "lo copien antes de continuar."
+            )
+            if visual_action not in hacer:
+                hacer.insert(0, visual_action)
+            step["hacer"] = hacer
+        notes.append("Versión con apoyos visuales explícitos para el tablero.")
+    elif kind == "change_difficulty":
+        level = str(payload.get("difficulty") or "adaptada").lower()
+        out["difficulty"] = level
+        for step in sequence:
+            for problem in step.get("problemas") or []:
+                enunciado = str(problem.get("enunciado") or "")
+                if "fácil" in level or level in {"baja", "facil", "easier"}:
+                    problem["enunciado"] = (
+                        f"[Nivel guiado] {enunciado} "
+                        "(Pista: identifica primero los datos conocidos y el dato pedido.)"
+                    )
+                    proc = list(problem.get("procedimiento") or [])
+                    if "Revisa el ejemplo del tablero antes de empezar." not in proc:
+                        proc.insert(0, "Revisa el ejemplo del tablero antes de empezar.")
+                    problem["procedimiento"] = proc
+                elif "difícil" in level or level in {"alta", "dificil", "harder", "reto"}:
+                    problem["enunciado"] = (
+                        f"[Reto] {enunciado} "
+                        "Además justifica por qué descartas un procedimiento incorrecto."
+                    )
+                else:
+                    problem["enunciado"] = (
+                        f"[Adaptado] {enunciado} "
+                        "Incluye una pista opcional al final si el grupo lo necesita."
+                    )
+        notes.append(f"Dificultad ajustada a: {level}.")
+    elif kind == "adaptar_imprimir":
+        out["printable"] = True
+        out["supports"] = (
+            "Anexo imprimible: hoja del estudiante con consignas numeradas, "
+            "espacio de respuesta y checklist de autoevaluación. Sin enlaces ni apps."
+        )
+        for step in sequence:
+            mats = [
+                m for m in (step.get("materiales") or [])
+                if not re.search(r"internet|video|link|app|pantalla|proyector", str(m), re.I)
+            ]
+            if "hoja impresa" not in mats:
+                mats.append("hoja impresa")
+            if "lápiz" not in mats:
+                mats.append("lápiz")
+            step["materiales"] = mats or ["hoja impresa", "lápiz"]
+            decir = str(step.get("decir") or "")
+            if decir and "hoja" not in decir.lower():
+                step["decir"] = decir + " Trabajamos en la hoja impresa; no necesitamos internet."
+        activities = []
+        for step in sequence:
+            for problem in step.get("problemas") or []:
+                if problem.get("enunciado"):
+                    activities.append(str(problem["enunciado"]))
+            if not (step.get("problemas") or []) and step.get("descripcion"):
+                activities.append(str(step["descripcion"]))
+        student["instructions"] = (
+            "Trabaja en silencio sobre la hoja. Escribe el procedimiento completo. "
+            "No uses celular ni internet."
+        )
+        if activities:
+            student["activities"] = activities[:6]
+        notes.append("Versión imprimible sin dependencia de internet.")
+    elif kind == "edit":
+        instruction = str(payload.get("instruction") or "").strip()
+        if instruction:
+            notes.append(f"Pedido del docente (sin IA): {instruction[:240]}")
+        if payload.get("title"):
+            out["title"] = payload["title"]
+            student["title"] = payload["title"]
+        if payload.get("purpose"):
+            out["purpose"] = payload["purpose"]
+            student["purpose"] = payload["purpose"]
+        if isinstance(payload.get("sequence"), list) and payload["sequence"]:
+            sequence = payload["sequence"]
+
+    out["sequence"] = sequence
+    out["teacher_notes"] = notes
+    out["student_version"] = student
+    out["generation"] = {
+        **(out.get("generation") or {}),
+        "mode": "fallback_revise",
+        "revision": kind,
+    }
+    return out
+
+
+def revise_sequence_content(
+    content: Dict[str, Any],
+    *,
+    kind: str,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Regenera la secuencia/guía según una acción del docente."""
+    payload = payload or {}
+    kind = (kind or "").strip().lower()
+    if kind not in REVISION_PROMPTS:
+        return _fallback_revise(content, kind=kind or "edit", payload=payload)
+
+    # Edición estructural explícita: aplicar campos sin llamar al modelo.
+    if kind == "edit" and isinstance(payload.get("sequence"), list) and not payload.get("instruction"):
+        return _fallback_revise(content, kind="edit", payload=payload)
+
+    api_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    if not api_key:
+        return _fallback_revise(content, kind=kind, payload=payload)
+
+    try:
+        from openai import OpenAI
+    except Exception:
+        return _fallback_revise(content, kind=kind, payload=payload)
+
+    current = {
+        "title": content.get("title"),
+        "purpose": content.get("purpose"),
+        "success_criteria": content.get("success_criteria") or [],
+        "sequence": content.get("sequence") or [],
+        "supports": content.get("supports"),
+        "practice": content.get("practice"),
+        "evaluation": content.get("evaluation") or {},
+        "teacher_notes": content.get("teacher_notes") or [],
+        "student_version": content.get("student_version") or {},
+        "context": content.get("context") or {},
+        "difficulty": content.get("difficulty"),
+        "printable": content.get("printable"),
+    }
+    revision_text = REVISION_PROMPTS[kind]
+    if kind == "change_difficulty":
+        revision_text += f" Nivel solicitado: {payload.get('difficulty') or 'adaptada'}."
+    if kind == "edit" and payload.get("instruction"):
+        revision_text += f" Pedido del docente: {payload.get('instruction')}"
+
+    system = (
+        "Eres un coach de aula. Revisas una secuencia ya existente y la reescribes "
+        "completa en JSON. Conserva curso/área/tema/duración. Responde SOLO JSON "
+        "válido con la misma forma de la secuencia ejecutable."
+    )
+    user = (
+        f"Acción de revisión: {kind}\n"
+        f"Instrucción: {revision_text}\n\n"
+        f"Secuencia actual:\n{json.dumps(current, ensure_ascii=False)}\n\n"
+        "Devuelve JSON con: title, purpose, success_criteria, sequence (5 momentos "
+        "con momento/minutos/decir/hacer/materiales/problemas/respuestas_esperadas/"
+        "errores_comunes/descripcion), supports, practice, evaluation, teacher_notes, "
+        "student_version {title, purpose, instructions, activities}."
+    )
+    try:
+        client = OpenAI(api_key=api_key)
+        response = client.chat.completions.create(
+            model=os.environ.get("TEACHER_AGENT_MODEL") or "gpt-4o-mini",
+            temperature=0.35,
+            max_tokens=4500,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        )
+        raw = response.choices[0].message.content or "{}"
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("sequence"):
+            return _fallback_revise(content, kind=kind, payload=payload)
+
+        out = dict(content or {})
+        for key in (
+            "title", "purpose", "success_criteria", "supports",
+            "practice", "evaluation", "teacher_notes", "student_version",
+        ):
+            if data.get(key) is not None:
+                out[key] = data[key]
+        out["sequence"] = _normalize_sequence_steps(
+            data.get("sequence"), content.get("sequence") or []
+        )
+        if kind == "change_difficulty":
+            out["difficulty"] = payload.get("difficulty") or "adaptada"
+        if kind == "adaptar_imprimir":
+            out["printable"] = True
+        if kind == "edit":
+            if payload.get("title"):
+                out["title"] = payload["title"]
+            if payload.get("purpose"):
+                out["purpose"] = payload["purpose"]
+        student = dict(out.get("student_version") or {})
+        if not (student.get("activities") or []):
+            student["activities"] = [
+                problem.get("enunciado")
+                for step in out["sequence"]
+                for problem in (step.get("problemas") or [])
+                if problem.get("enunciado")
+            ][:6]
+            out["student_version"] = student
+        out["generation"] = {
+            "mode": "openai_revise",
+            "model": response.model,
+            "revision": kind,
+        }
+        return out
+    except Exception:
+        logger.exception("Falló la revisión IA de la secuencia (%s)", kind)
+        return _fallback_revise(content, kind=kind, payload=payload)

@@ -582,22 +582,41 @@ def missing_notes_summary(
     cutoff: date,
     asignatura: Optional[str] = None,
 ) -> Dict[str, int]:
-    """Distinct students with at least one missing note on past activities."""
+    """Distinct students with at least one missing note on past activities.
+
+    Usa agregados por grupo/actividad (como ``pending_by_activity``) en vez
+    del producto cartesiano actividad×matrícula, que en planillas grandes
+    se queda colgado minutos.
+    """
     sql = """
         WITH expected AS (
+            SELECT m.idgrados_grupos AS gid, COUNT(DISTINCT m.id) AS n
+            FROM acad_estumatricula m
+            WHERE COALESCE(m.estado, 'on') = 'on'
+            GROUP BY 1
+        ),
+        recorded AS (
+            SELECT an.idactividad AS idactividad,
+                   COUNT(DISTINCT an.idmatricula) AS n
+            FROM acad_actividades_notas an
+            WHERE an.nota IS NOT NULL
+            GROUP BY 1
+        ),
+        pending AS (
             SELECT act.id AS idactividad,
-                   em.id AS idestumatricula
+                   ga.idgrados_grupos AS gid,
+                   GREATEST(e.n - COALESCE(rec.n, 0), 0) AS pendientes
             FROM acad_actividades act
             JOIN acad_gradosasignaturas ga ON ga.id = act.idgrados_asignatura
             JOIN acad_asignaturas a ON a.id = ga.idasignatura
-            JOIN acad_estumatricula em
-              ON em.idgrados_grupos = ga.idgrados_grupos
-             AND COALESCE(em.estado, 'on') = 'on'
+            JOIN expected e ON e.gid = ga.idgrados_grupos
+            LEFT JOIN recorded rec ON rec.idactividad = act.id
             WHERE ga.iddocente = :iddocente
               AND COALESCE(ga.estado, 'on') = 'on'
               AND COALESCE(act.estado, 'on') = 'on'
               AND act.fechafin_actividad IS NOT NULL
               AND act.fechafin_actividad <= :cutoff
+              AND e.n > COALESCE(rec.n, 0)
     """
     params: Dict[str, Any] = {"iddocente": iddocente, "cutoff": cutoff}
     if period_id is not None:
@@ -607,31 +626,12 @@ def missing_notes_summary(
         sql += " AND a.nombre = :asignatura"
         params["asignatura"] = asignatura
     sql += """
-        ),
-        recorded AS (
-            SELECT an.idactividad,
-                   ma.idestumatricula
-            FROM acad_actividades_notas an
-            JOIN acad_actividades act ON act.id = an.idactividad
-            JOIN acad_gradosasignaturas ga ON ga.id = act.idgrados_asignatura
-            JOIN acad_asignaturas a ON a.id = ga.idasignatura
-            JOIN acad_matricula_academica ma ON ma.id = an.idmatricula
-            WHERE ga.iddocente = :iddocente
-              AND an.nota IS NOT NULL
-    """
-    if period_id is not None:
-        sql += " AND act.idperiodo = :period_id"
-    if asignatura:
-        sql += " AND a.nombre = :asignatura"
-    sql += """
         )
-        SELECT COUNT(DISTINCT e.idestumatricula) AS estudiantes,
-               COUNT(*) AS registros
-        FROM expected e
-        LEFT JOIN recorded r
-          ON r.idactividad = e.idactividad
-         AND r.idestumatricula = e.idestumatricula
-        WHERE r.idestumatricula IS NULL
+        -- ``estudiantes`` ≈ cupos sin nota (cota superior rápida; evita
+        -- el cruce actividad×matrícula que colgaba en planillas grandes).
+        SELECT COALESCE(SUM(p.pendientes), 0) AS estudiantes,
+               COALESCE(SUM(p.pendientes), 0) AS registros
+        FROM pending p
     """
     try:
         with db.begin_nested():

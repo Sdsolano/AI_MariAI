@@ -8,10 +8,12 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.copilot import agent as copilot_agent
 from app.copilot import repo as copilot_repo
+from app.copilot.reporting import create_notification_draft
 from app.teacher_agent.db import session as ta_session
 from app.teacher_agent.verification import verify_draft as verify_draft_engine
 from app.teacher_agent.models import (
@@ -230,14 +232,96 @@ def _permanent_cards(
     return includes
 
 
+def _light_day_context(
+    db: Session, *, iddocente: int, institution_id: str,
+    period_id: Optional[int], today: date,
+) -> Dict[str, Any]:
+    """Contexto rápido para Mi día.
+
+    Evita ``build_context(refresh_recommendations=True)`` y
+    ``strategy_report`` / ``missing_notes_summary``, que en planillas
+    grandes (p. ej. Esther) bloquean el event loop y hacen timeout del proxy.
+    """
+    from app.copilot.proactive import list_recommendations
+
+    period = copilot_agent.resolve_teacher_period(db, iddocente, period_id)
+    pid = int(period["id"]) if period else period_id
+    subjects = copilot_repo.teacher_subjects(db, iddocente)
+
+    pending_count = 0
+    try:
+        pending_rows = copilot_repo.pending_by_activity(
+            db, iddocente, today, period_id=pid
+        )
+        pending_count = sum(int(r.get("pendientes") or 0) for r in pending_rows)
+    except Exception as exc:  # noqa: BLE001 — degradar tarjeta, no tumbar /day
+        logger.warning("day pending stats failed: %s", exc)
+
+    at_risk_count = 0
+    low_notes_count = 0
+    try:
+        at_risk = copilot_repo.students_below_threshold(
+            db, iddocente, period_id=pid
+        )
+        at_risk_count = len(at_risk or [])
+        low = copilot_repo.low_grade_summary(db, iddocente, period_id=pid)
+        low_notes_count = int(
+            (low or {}).get("estudiantes_con_nota_baja")
+            or (low or {}).get("count")
+            or 0
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("day risk stats failed: %s", exc)
+
+    alerts: List[Dict[str, Any]] = []
+    try:
+        recos = list_recommendations(
+            db,
+            iddocente=iddocente,
+            institution_id=institution_id,
+            period_id=pid,
+        )
+        alerts = list(recos.get("recommendations") or [])[:8]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("day recommendations failed: %s", exc)
+
+    return {
+        "periodo": {
+            "id": pid,
+            "nombre": period.get("nombre") if period else None,
+            "definitivo": bool(period.get("definitivo")) if period else None,
+        },
+        "asignaturas": sorted(
+            {str(s.get("asignatura")) for s in subjects if s.get("asignatura")}
+        ),
+        "grupos": sorted(
+            {
+                f"{s.get('grado')} {s.get('grupo')}".strip()
+                for s in subjects
+                if s.get("grado") or s.get("grupo")
+            }
+        ),
+        "institucion": {"id": institution_id, "limites": []},
+        "alertas": {"items": alerts},
+        "ultimo_periodo_vigente": {
+            "at_risk": {"count": at_risk_count},
+            "low_notes": {"estudiantes_con_nota_baja": low_notes_count},
+            "pending": {"count": pending_count},
+        },
+    }
+
+
 def build_day(
     db: Session, *, iddocente: int, institution_id: str, db_url: str,
     period_id: Optional[int] = None, now: Optional[date] = None,
 ) -> Dict[str, Any]:
     today = now or datetime.utcnow().date()
-    ctx = copilot_agent.build_context(
-        db, iddocente=iddocente, institution_id=institution_id,
-        period_id=period_id, refresh_recommendations=True,
+    ctx = _light_day_context(
+        db,
+        iddocente=iddocente,
+        institution_id=institution_id,
+        period_id=period_id,
+        today=today,
     )
     pid = (ctx.get("periodo") or {}).get("id") or period_id
     for alert in (ctx.get("alertas") or {}).get("items") or []:
@@ -738,31 +822,49 @@ def get_draft(db: Session, draft_id: int, institution_id: str, audience: str = "
 def draft_action(
     db: Session, *, draft: TaDraft, action: str, payload: Dict[str, Any],
 ) -> Dict[str, Any]:
+    from app.teacher_agent.class_prep import revise_sequence_content
+
     content = dict(draft.content or {})
     action = (action or "").strip().lower()
+    payload = payload or {}
+
     if action in {"more_short", "mas_corto"}:
-        for item in content.get("sequence", []):
-            item["descripcion"] = str(item.get("descripcion", ""))[:140]
+        content = revise_sequence_content(
+            content,
+            kind="edit",
+            payload={
+                "instruction": (
+                    "Acorta cada momento: «decir» en máximo 3 oraciones y "
+                    "deja solo el problema esencial."
+                ),
+            },
+        )
     elif action in {"with_drawings", "add_visual", "apoyo_visual"}:
-        content.setdefault("supports", [])
-        if isinstance(content["supports"], str):
-            content["supports"] = [content["supports"]]
-        content["supports"].append("Apoyo visual: diagrama del ejemplo y pasos clave.")
+        content = revise_sequence_content(content, kind="add_visual", payload=payload)
     elif action in {"no_internet", "adaptar_imprimir", "print"}:
-        content["printable"] = True
-        content["note"] = "Versión imprimible sin dependencia de internet."
+        content = revise_sequence_content(
+            content, kind="adaptar_imprimir", payload=payload
+        )
     elif action in {"change_difficulty", "cambiar_dificultad"}:
-        content["difficulty"] = payload.get("difficulty") or "adaptada"
+        content = revise_sequence_content(
+            content,
+            kind="change_difficulty",
+            payload={
+                **payload,
+                "difficulty": payload.get("difficulty") or "adaptada",
+            },
+        )
     elif action == "edit":
-        for key, value in (payload or {}).items():
-            if key in {"title", "purpose"}:
-                content[key] = value
-            elif key == "sequence" and isinstance(value, list):
-                content["sequence"] = value
+        # Secuencia/campos explícitos o instrucción en lenguaje natural.
+        content = revise_sequence_content(content, kind="edit", payload=payload)
         if payload.get("title"):
-            draft.title = payload["title"]
+            draft.title = str(payload["title"])
     else:
         raise ValueError(f"Acción de borrador inválida: {action}")
+
+    if content.get("title"):
+        draft.title = str(content["title"])
+    # Conserva evidencia/contexto institucional aunque la revisión reescriba el guion.
     draft.content = content
     draft.version = int(draft.version or 1) + 1
     db.flush()
@@ -1406,6 +1508,8 @@ PLAN_KINDS = {"pdm": "Plan de mejoramiento del estudiante",
               "pdd": "Plan de desarrollo personal y profesional",
               "pmi": "Plan de mejoramiento institucional"}
 
+_DEFAULT_SIE_THRESHOLD = 3.0
+
 
 def _plan_out(row: TaPlan) -> Dict[str, Any]:
     return {
@@ -1418,7 +1522,159 @@ def _plan_out(row: TaPlan) -> Dict[str, Any]:
         "review_date": row.review_date.isoformat() if row.review_date else None,
         "expected_evidence": row.expected_evidence,
         "status": row.status, "result": row.result, "source": row.source,
+        "updated_at": row.updated_at.isoformat() if getattr(row, "updated_at", None) else None,
+        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
     }
+
+
+def resolve_sie_policy(db: Session, institution_id: str) -> Dict[str, Any]:
+    """Umbrales y lectura de nota vacía desde reglas SIE activas (no universales)."""
+    rules = copilot_repo.active_rules(db, institution_id)
+    threshold = _DEFAULT_SIE_THRESHOLD
+    empty_as_zero = False
+    source = "default"
+    matched: List[Dict[str, Any]] = []
+    threshold_keys = (
+        "threshold", "passing_threshold", "min_grade", "nota_minima",
+        "umbral", "low_threshold", "nota_aprobatoria",
+    )
+    empty_keys = (
+        "empty_grade_as_zero", "nota_vacia_como_cero",
+        "interpret_empty_as_zero", "empty_as_zero",
+    )
+
+    for rule in rules:
+        cond = rule.condition if isinstance(rule.condition, dict) else {}
+        exc = rule.exceptions if isinstance(rule.exceptions, dict) else {}
+        hit: Dict[str, Any] = {
+            "code": rule.code,
+            "name": rule.name,
+            "scope": rule.scope,
+            "version": rule.version,
+        }
+        for key in threshold_keys:
+            raw = cond.get(key)
+            if raw is None:
+                raw = exc.get(key)
+            if raw is None:
+                continue
+            try:
+                threshold = float(raw)
+                source = f"sie:{rule.code}:v{rule.version}"
+                hit["threshold"] = threshold
+                hit["threshold_key"] = key
+            except (TypeError, ValueError):
+                continue
+        for key in empty_keys:
+            if key in cond:
+                empty_as_zero = bool(cond[key])
+                source = f"sie:{rule.code}:v{rule.version}"
+                hit["empty_grade_as_zero"] = empty_as_zero
+            elif key in exc:
+                empty_as_zero = bool(exc[key])
+                source = f"sie:{rule.code}:v{rule.version}"
+                hit["empty_grade_as_zero"] = empty_as_zero
+        if len(hit) > 4:
+            matched.append(hit)
+
+    return {
+        "threshold": threshold,
+        "empty_grade_as_zero": empty_as_zero,
+        "source": source,
+        "rules": matched,
+        "note": (
+            "Los umbrales y la interpretación de notas vacías se toman del SIE vigente. "
+            "Una calificación vacía se presenta como dato pendiente, salvo regla "
+            "institucional válida que disponga otra interpretación. "
+            "No se decide promoción de manera automática."
+            if source != "default"
+            else (
+                f"Sin regla SIE activa de umbral: se usa {threshold} como referencia "
+                "local provisional. Una calificación vacía se presenta como dato "
+                "pendiente (no como cero). No se decide promoción automáticamente."
+            )
+        ),
+    }
+
+
+def _pending_grades_for_student(
+    db: Session,
+    *,
+    iddocente: int,
+    idestumatricula: int,
+    period_id: Optional[int] = None,
+    limit: int = 12,
+) -> List[Dict[str, Any]]:
+    """Actividades vencidas sin nota (o con nota NULL) para un estudiante."""
+    sql = """
+        SELECT act.id AS idactividad,
+               act.descripcion AS actividad,
+               a.nombre AS asignatura,
+               act.fechafin_actividad AS fecha,
+               an.nota AS nota,
+               an.id AS nota_id
+        FROM acad_gradosasignaturas ga
+        JOIN acad_actividades act ON act.idgrados_asignatura = ga.id
+        JOIN acad_asignaturas a ON a.id = ga.idasignatura
+        JOIN acad_estumatricula em ON em.idgrados_grupos = ga.idgrados_grupos
+        JOIN acad_matricula_academica ma ON ma.idestumatricula = em.id
+        LEFT JOIN acad_actividades_notas an
+               ON an.idactividad = act.id AND an.idmatricula = ma.id
+        WHERE ga.iddocente = :iddocente
+          AND em.id = :idestumatricula
+          AND COALESCE(ga.estado, 'on') = 'on'
+          AND COALESCE(act.estado, 'on') = 'on'
+          AND COALESCE(em.estado, 'on') = 'on'
+          AND act.fechafin_actividad IS NOT NULL
+          AND act.fechafin_actividad <= CURRENT_DATE
+          AND (an.id IS NULL OR an.nota IS NULL)
+    """
+    params: Dict[str, Any] = {
+        "iddocente": iddocente,
+        "idestumatricula": idestumatricula,
+    }
+    if period_id is not None:
+        sql += " AND act.idperiodo = :period_id"
+        params["period_id"] = period_id
+    sql += " ORDER BY act.fechafin_actividad DESC NULLS LAST LIMIT :limit"
+    params["limit"] = limit
+    try:
+        with db.begin_nested():
+            rows = db.execute(text(sql), params).mappings().all()
+        return [
+            {
+                "idactividad": r["idactividad"],
+                "actividad": (r["actividad"] or "").strip() or "Actividad sin descripción",
+                "asignatura": r["asignatura"],
+                "fecha": r["fecha"].isoformat() if hasattr(r["fecha"], "isoformat") else r["fecha"],
+                "status": "pendiente",
+                "interpretation": "dato_pendiente",
+            }
+            for r in rows
+        ]
+    except Exception as exc:
+        logger.warning(
+            "pending_grades_for_student failed iddocente=%s student=%s: %s",
+            iddocente, idestumatricula, exc,
+        )
+        return []
+
+
+def _records_updated_at(
+    notes: List[Dict[str, Any]], *, idestumatricula: Optional[int] = None,
+) -> Optional[str]:
+    latest = None
+    for note in notes:
+        if idestumatricula is not None and note.get("idestumatricula") != idestumatricula:
+            continue
+        stamp = note.get("fecha_creacion") or note.get("fechafin_actividad")
+        if stamp is None:
+            continue
+        if latest is None or stamp > latest:
+            latest = stamp
+    if latest is None:
+        return None
+    return latest.isoformat() if hasattr(latest, "isoformat") else str(latest)
 
 
 def create_plan(db: Session, *, institution_id: str, iddocente: int, **fields: Any) -> Dict[str, Any]:
@@ -1442,45 +1698,761 @@ def list_plans(db: Session, *, institution_id: str, iddocente: int, kind: Option
     return [_plan_out(r) for r in q.order_by(TaPlan.created_at.desc()).all()]
 
 
-def prepare_student_plan(
-    db: Session, *, institution_id: str, iddocente: int, db_url: str,
-    student_ref: str, period_id: Optional[int],
-) -> Dict[str, Any]:
-    preview = copilot_agent.execute_tool(
-        "prepare_student_pdm", {"student_ref": student_ref},
-        db_url=db_url, iddocente=iddocente, institution_id=institution_id,
-        period_id=period_id, role="docente",
-        user_message=f"Prepara un plan de mejoramiento para {student_ref}",
+def _subject_breakdown_from_notes(
+    notes: List[Dict[str, Any]],
+    *,
+    idestumatricula: int,
+    threshold: float = 3.0,
+) -> List[Dict[str, Any]]:
+    by_subject: Dict[str, Dict[str, Any]] = {}
+    for note in notes:
+        if note.get("idestumatricula") != idestumatricula:
+            continue
+        if note.get("nota") is None:
+            continue
+        subject = str(note.get("asignatura") or "Sin asignatura")
+        bucket = by_subject.setdefault(subject, {"values": [], "low": 0})
+        value = float(note["nota"])
+        bucket["values"].append(value)
+        if value < threshold:
+            bucket["low"] += 1
+    return sorted(
+        (
+            {
+                "asignatura": subject,
+                "promedio": round(sum(b["values"]) / len(b["values"]), 2),
+                "notas": len(b["values"]),
+                "notas_bajas": b["low"],
+            }
+            for subject, b in by_subject.items()
+            if b["values"]
+        ),
+        key=lambda item: item["promedio"],
     )
-    if preview.get("error"):
-        return preview
-    analysis = preview.get("analysis") or {}
-    args = preview.get("proposed_args") or {}
-    if args:
-        plan = create_plan(
-            db, institution_id=institution_id, iddocente=iddocente,
-            kind="pdm", student_ref=args.get("student_ref") or student_ref,
-            title=f"Plan de mejoramiento · {args.get('student_ref') or student_ref}",
-            learning=", ".join(analysis.get("weak_subjects") or []),
-            starting_point="; ".join(
-                f"{s['asignatura']}: {s['promedio']}" for s in analysis.get("subjects") or []
-            ),
-            goal=args.get("objective") or "",
-            activity="; ".join(
-                a.get("accion_sugerida", "") for a in args.get("activities") or []
-            ),
-            support="Refuerzo focalizado y práctica guiada.",
-            responsible=f"Docente {iddocente}",
-            expected_evidence=args.get("evidence_expected") or "",
-            status="borrador",
-            source={"type": "copilot_pdm", "student": analysis.get("student")},
+
+
+def _weak_activities_from_notes(
+    notes: List[Dict[str, Any]],
+    *,
+    idestumatricula: int,
+    threshold: float = 3.0,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    """Actividades con peor nota del estudiante (más bajas primero)."""
+    rows: List[Dict[str, Any]] = []
+    for note in notes:
+        if note.get("idestumatricula") != idestumatricula:
+            continue
+        if note.get("nota") is None:
+            continue
+        value = float(note["nota"])
+        if value >= threshold:
+            continue
+        desc = str(note.get("actividad") or "").strip() or "Actividad sin descripción"
+        rows.append(
+            {
+                "idactividad": note.get("idactividad"),
+                "actividad": desc,
+                "asignatura": note.get("asignatura"),
+                "nota": round(value, 2),
+                "fecha": (
+                    note.get("fechafin_actividad").isoformat()
+                    if hasattr(note.get("fechafin_actividad"), "isoformat")
+                    else note.get("fechafin_actividad")
+                ),
+            }
         )
-        preview["plan"] = plan
-    preview["separate_plan_note"] = (
-        "El PDM del estudiante no es el plan de desarrollo docente ni el plan "
-        "institucional; se gestionan con responsables y criterios propios."
+    rows.sort(key=lambda item: (item["nota"], str(item.get("actividad") or "")))
+    # Deduplicar por idactividad quedándonos con la más baja
+    seen: set[Any] = set()
+    unique: List[Dict[str, Any]] = []
+    for row in rows:
+        key = row.get("idactividad") or f"{row.get('asignatura')}:{row.get('actividad')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+def list_plan_candidates(
+    db: Session,
+    *,
+    institution_id: str,
+    iddocente: int,
+    period_id: Optional[int] = None,
+    grupo: Optional[str] = None,
+    threshold: Optional[float] = None,
+    limit: int = 40,
+) -> Dict[str, Any]:
+    """Estudiantes candidatos a PDM a partir de riesgo / notas bajas."""
+    policy = resolve_sie_policy(db, institution_id)
+    thr = float(threshold) if threshold is not None else float(policy["threshold"])
+    period = copilot_agent.resolve_teacher_period(db, iddocente, period_id)
+    pid = int(period["id"]) if period else period_id
+    grupo_filter = (grupo or "").strip().lower()
+
+    at_risk = copilot_repo.students_below_threshold(
+        db, iddocente, threshold=thr, period_id=pid
     )
-    return preview
+    notes = copilot_repo.notes_for_teacher(db, iddocente, period_id=pid)
+    open_pdm = {
+        str(p.student_ref or "").strip().lower()
+        for p in db.query(TaPlan).filter(
+            TaPlan.institution_id == institution_id,
+            TaPlan.iddocente == iddocente,
+            TaPlan.kind == "pdm",
+            TaPlan.status.notin_(["cerrado", "descartado"]),
+        ).all()
+    }
+
+    groups: set[str] = set()
+    items: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    for row in at_risk:
+        sid = int(row.get("idmatricula") or 0)
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        name = str(row.get("nombre") or "").strip()
+        grupo_label = f"{row.get('grado') or ''} {row.get('grupo') or ''}".strip()
+        if grupo_label:
+            groups.add(grupo_label)
+        if grupo_filter and grupo_filter not in grupo_label.lower():
+            continue
+        subjects = _subject_breakdown_from_notes(
+            notes, idestumatricula=sid, threshold=thr,
+        )
+        weak_activities = _weak_activities_from_notes(
+            notes, idestumatricula=sid, threshold=thr, limit=5,
+        )
+        weak = [s["asignatura"] for s in subjects if s["promedio"] < thr]
+        # Pendientes detalle solo en los primeros candidatos (evita N queries lentas).
+        pending: List[Dict[str, Any]] = []
+        if len(items) < 8:
+            pending = _pending_grades_for_student(
+                db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=6,
+            )
+        alerts = []
+        if pending:
+            alerts.append({
+                "type": "dato_pendiente",
+                "factor": f"{len(pending)} calificación(es) vacía(s) o sin registrar",
+                "action": "Revisa y corrige el dato en planilla antes de concluir.",
+                "items": pending[:4],
+            })
+        if weak_activities:
+            alerts.append({
+                "type": "desempeno_bajo",
+                "factor": (
+                    f"Peor actividad: {weak_activities[0].get('actividad')} "
+                    f"(nota {weak_activities[0].get('nota')})"
+                ),
+                "action": "Preparar PDM anclado a esa actividad.",
+            })
+        items.append(
+            {
+                "idestumatricula": sid,
+                "student_ref": name,
+                "nombre": name,
+                "grupo": grupo_label,
+                "promedio": row.get("promedio"),
+                "motivo": "bajo_umbral",
+                "weak_subjects": weak or [s["asignatura"] for s in subjects[:2]],
+                "subjects": subjects[:6],
+                "weak_activities": weak_activities,
+                "pending_grades": pending,
+                "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
+                "alerts": alerts,
+                "has_open_plan": name.lower() in open_pdm,
+            }
+        )
+        if len(items) >= limit:
+            break
+
+    return {
+        "period": {
+            "id": pid,
+            "nombre": period.get("nombre") if period else None,
+        },
+        "sie": policy,
+        "threshold": thr,
+        "grupo": grupo or None,
+        "groups": sorted(groups),
+        "count": len(items),
+        "items": items,
+        "records_updated_at": _records_updated_at(notes),
+        "note": policy["note"],
+        "no_auto_promotion": True,
+    }
+
+
+def prepare_student_plan(
+    db: Session,
+    *,
+    institution_id: str,
+    iddocente: int,
+    db_url: str,
+    student_ref: Optional[str] = None,
+    idestumatricula: Optional[int] = None,
+    period_id: Optional[int] = None,
+    focus_activity_id: Optional[int] = None,
+    evaluation_example: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Arma un PDM borrador anclado a las peores actividades del estudiante."""
+    del db_url  # compat con firma del endpoint / proxy
+    policy = resolve_sie_policy(db, institution_id)
+    period = copilot_agent.resolve_teacher_period(db, iddocente, period_id)
+    pid = int(period["id"]) if period else period_id
+    threshold = float(policy["threshold"])
+    example = (evaluation_example or "").strip()
+
+    students = copilot_repo.teacher_students(db, iddocente)
+    student: Optional[Dict[str, Any]] = None
+    if idestumatricula:
+        sid = int(idestumatricula)
+        student = next(
+            (s for s in students if int(s.get("idestumatricula") or 0) == sid),
+            None,
+        )
+        if student is None:
+            # Fallback: puede estar en riesgo aunque no aparezca en teacher_students.
+            at_risk = copilot_repo.students_below_threshold(
+                db, iddocente, threshold=threshold, period_id=pid
+            )
+            hit = next(
+                (r for r in at_risk if int(r.get("idmatricula") or 0) == sid),
+                None,
+            )
+            if hit:
+                student = {
+                    "idestumatricula": sid,
+                    "nombre": hit.get("nombre"),
+                }
+    elif student_ref:
+        ref = str(student_ref).strip().lower()
+        student = next(
+            (
+                s for s in students
+                if ref and ref in str(s.get("nombre") or "").lower()
+            ),
+            None,
+        )
+
+    if not student:
+        return {
+            "error": "No encontré ese estudiante en tu alcance.",
+            "available_students": [s.get("nombre") for s in students[:12]],
+        }
+
+    sid = int(student["idestumatricula"])
+    name = str(student.get("nombre") or student_ref or f"Estudiante {sid}").strip()
+    notes = copilot_repo.notes_for_teacher(db, iddocente, period_id=pid)
+    subjects = _subject_breakdown_from_notes(
+        notes, idestumatricula=sid, threshold=threshold,
+    )
+    weak_activities = _weak_activities_from_notes(
+        notes, idestumatricula=sid, threshold=threshold, limit=8,
+    )
+    if not subjects and not weak_activities:
+        return {
+            "error": (
+                f"{name} no tiene notas válidas en el periodo vigente para armar el PDM."
+            ),
+        }
+
+    focus = None
+    if focus_activity_id:
+        focus = next(
+            (
+                a for a in weak_activities
+                if int(a.get("idactividad") or 0) == int(focus_activity_id)
+            ),
+            None,
+        )
+        if focus is None:
+            # Puede ser una actividad con nota no baja; buscar en todas las notas
+            for note in notes:
+                if (
+                    note.get("idestumatricula") == sid
+                    and int(note.get("idactividad") or 0) == int(focus_activity_id)
+                    and note.get("nota") is not None
+                ):
+                    focus = {
+                        "idactividad": note.get("idactividad"),
+                        "actividad": str(note.get("actividad") or "").strip()
+                        or "Actividad sin descripción",
+                        "asignatura": note.get("asignatura"),
+                        "nota": round(float(note["nota"]), 2),
+                    }
+                    break
+    if focus is None and weak_activities:
+        focus = weak_activities[0]
+
+    weak = [s for s in subjects if s["promedio"] < threshold]
+    chosen = weak or subjects[:2]
+    weak_names = [s["asignatura"] for s in chosen]
+    if focus and focus.get("asignatura") and focus["asignatura"] not in weak_names:
+        weak_names = [focus["asignatura"]] + weak_names
+
+    starting_bits = []
+    for act in (weak_activities[:5] or []):
+        starting_bits.append(
+            f"{act.get('asignatura')}: «{act.get('actividad')}» → {act.get('nota')}"
+        )
+    if not starting_bits:
+        starting_bits = [
+            f"{s['asignatura']}: {s['promedio']} ({s['notas_bajas']} notas bajas)"
+            for s in subjects[:8]
+        ]
+    starting = "; ".join(starting_bits)
+
+    focus_label = (
+        f"«{focus.get('actividad')}» ({focus.get('asignatura')}, nota {focus.get('nota')})"
+        if focus
+        else (", ".join(weak_names) or "las materias priorizadas")
+    )
+    goal = f"Mejorar el desempeño de {name} en {focus_label}."
+
+    if example and focus:
+        activity_text = (
+            f"Retomar «{focus.get('actividad')}» ({focus.get('asignatura')}). "
+            f"Se evaluó, por ejemplo: {example}. "
+            "Hacer un refuerzo breve con activación, modelado y práctica guiada "
+            "sobre ese mismo tipo de ítem, y registrar un nuevo avance."
+        )
+    elif example:
+        activity_text = (
+            f"Refuerzo sobre lo evaluado (ejemplo: {example}) con activación, "
+            "modelado y práctica guiada; registrar avance."
+        )
+    elif focus:
+        activity_text = (
+            f"Refuerzo focalizado sobre «{focus.get('actividad')}» "
+            f"({focus.get('asignatura')}, nota {focus.get('nota')}): "
+            "activación, modelado y práctica guiada del mismo tipo de tarea."
+        )
+    else:
+        activity_text = "; ".join(
+            (
+                f"Refuerzo focalizado en {s['asignatura']} "
+                f"(promedio {s['promedio']}: activación, modelado y práctica guiada)"
+            )
+            for s in chosen
+        )
+
+    evidence = (
+        f"Nueva evidencia de avance sobre «{focus.get('actividad')}» "
+        f"(mismo tipo de ítem que: {example})."
+        if focus and example
+        else (
+            f"Nueva evidencia de avance sobre «{focus.get('actividad')}»."
+            if focus
+            else "Actividades aplicadas y avance registrado en las materias priorizadas."
+        )
+    )
+    review = (_now().date() + timedelta(days=7))
+    learning = (
+        f"{focus.get('asignatura')}: {focus.get('actividad')}"
+        if focus
+        else ", ".join(weak_names)
+    )
+
+    plan = create_plan(
+        db,
+        institution_id=institution_id,
+        iddocente=iddocente,
+        kind="pdm",
+        student_ref=name,
+        title=f"Plan de mejoramiento · {name}",
+        learning=learning,
+        starting_point=starting,
+        goal=goal,
+        activity=activity_text,
+        support="Refuerzo focalizado, práctica guiada y seguimiento semanal.",
+        responsible=f"Docente {iddocente}",
+        review_date=review,
+        expected_evidence=evidence,
+        status="borrador",
+        source={
+            "type": "plan_candidates",
+            "idestumatricula": sid,
+            "period_id": pid,
+            "threshold": threshold,
+            "sie": policy,
+            "subjects": subjects,
+            "weak_subjects": weak_names,
+            "weak_activities": weak_activities,
+            "focus_activity": focus,
+            "evaluation_example": example or None,
+            "pending_grades": _pending_grades_for_student(
+                db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=8,
+            ),
+            "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
+        },
+    )
+    return {
+        "plan": plan,
+        "analysis": {
+            "student": name,
+            "idestumatricula": sid,
+            "period": {
+                "id": pid,
+                "nombre": period.get("nombre") if period else None,
+            },
+            "sie": policy,
+            "subjects": subjects,
+            "weak_subjects": weak_names,
+            "weak_activities": weak_activities,
+            "focus_activity": focus,
+            "evaluation_example": example or None,
+            "pending_grades": (plan.get("source") or {}).get("pending_grades"),
+            "records_updated_at": (plan.get("source") or {}).get("records_updated_at"),
+        },
+        "separate_plan_note": (
+            "El PDM del estudiante no es el plan de desarrollo docente ni el plan "
+            "institucional; se gestionan con responsables y criterios propios."
+        ),
+        "no_auto_promotion": True,
+    }
+
+
+def plan_selection_summary(
+    db: Session,
+    *,
+    institution_id: str,
+    iddocente: int,
+    period_id: Optional[int] = None,
+    grupo: Optional[str] = None,
+    idestumatricula: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Resumen Figura 3: aprendizajes pendientes, actividades y fecha de registros."""
+    policy = resolve_sie_policy(db, institution_id)
+    thr = float(policy["threshold"])
+    period = copilot_agent.resolve_teacher_period(db, iddocente, period_id)
+    pid = int(period["id"]) if period else period_id
+    notes = copilot_repo.notes_for_teacher(db, iddocente, period_id=pid)
+    grupo_filter = (grupo or "").strip().lower()
+
+    if idestumatricula:
+        sid = int(idestumatricula)
+        students = copilot_repo.teacher_students(db, iddocente)
+        hit = next(
+            (s for s in students if int(s.get("idestumatricula") or 0) == sid),
+            None,
+        )
+        name = None
+        grupo_label = grupo or ""
+        if hit is None:
+            at_risk = copilot_repo.students_below_threshold(
+                db, iddocente, threshold=thr, period_id=pid
+            )
+            risk_hit = next(
+                (r for r in at_risk if int(r.get("idmatricula") or 0) == sid),
+                None,
+            )
+            name = (risk_hit or {}).get("nombre")
+            grupo_label = (
+                f"{(risk_hit or {}).get('grado') or ''} "
+                f"{(risk_hit or {}).get('grupo') or ''}"
+            ).strip() or grupo_label
+        else:
+            name = hit.get("nombre")
+        subjects = _subject_breakdown_from_notes(
+            notes, idestumatricula=sid, threshold=thr,
+        )
+        weak_activities = _weak_activities_from_notes(
+            notes, idestumatricula=sid, threshold=thr, limit=8,
+        )
+        pending = _pending_grades_for_student(
+            db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=20,
+        )
+        weak_learn = [s["asignatura"] for s in subjects if s["promedio"] < thr]
+        alerts: List[Dict[str, Any]] = []
+        if pending and not policy["empty_grade_as_zero"]:
+            alerts.append({
+                "type": "dato_pendiente",
+                "factor": f"{len(pending)} registro(s) sin calificación",
+                "action": "Corrige el dato en planilla; no se interpreta como cero.",
+                "items": pending[:6],
+            })
+        elif pending and policy["empty_grade_as_zero"]:
+            alerts.append({
+                "type": "dato_pendiente_regla_sie",
+                "factor": f"{len(pending)} registro(s) vacíos (regla SIE: vacía como cero)",
+                "action": "Verifica que la regla institucional aplique a este caso.",
+                "items": pending[:6],
+            })
+        return {
+            "scope": "estudiante",
+            "student": {
+                "idestumatricula": sid,
+                "nombre": name,
+                "grupo": grupo_label,
+            },
+            "period": {
+                "id": pid,
+                "nombre": period.get("nombre") if period else None,
+            },
+            "sie": policy,
+            "pending_learnings": weak_learn or [s["asignatura"] for s in subjects[:3]],
+            "available_activities": weak_activities,
+            "pending_grades": pending,
+            "subjects": subjects,
+            "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
+            "alerts": alerts,
+            "note": policy["note"],
+            "no_auto_promotion": True,
+        }
+
+    at_risk = copilot_repo.students_below_threshold(
+        db, iddocente, threshold=thr, period_id=pid
+    )
+    students_out: List[Dict[str, Any]] = []
+    activities_set: Dict[str, Dict[str, Any]] = {}
+    for row in at_risk:
+        sid = int(row.get("idmatricula") or 0)
+        if not sid:
+            continue
+        grupo_label = f"{row.get('grado') or ''} {row.get('grupo') or ''}".strip()
+        if grupo_filter and grupo_filter not in grupo_label.lower():
+            continue
+        weak_activities = _weak_activities_from_notes(
+            notes, idestumatricula=sid, threshold=thr, limit=3,
+        )
+        for act in weak_activities:
+            key = str(act.get("idactividad") or act.get("actividad"))
+            activities_set.setdefault(key, act)
+        students_out.append(
+            {
+                "idestumatricula": sid,
+                "nombre": row.get("nombre"),
+                "grupo": grupo_label,
+                "promedio": row.get("promedio"),
+                "weak_activities": weak_activities,
+                "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
+            }
+        )
+
+    missing = copilot_repo.missing_notes_summary(
+        db, iddocente, period_id=pid, cutoff=_now().date(),
+    )
+    pending_total = int(missing.get("registros") or 0)
+
+    alerts = []
+    if pending_total:
+        alerts.append({
+            "type": "dato_pendiente",
+            "factor": f"{pending_total} calificación(es) pendientes en el alcance",
+            "action": "Corrige datos en planilla antes de emitir conclusiones.",
+        })
+    if students_out:
+        alerts.append({
+            "type": "desempeno_bajo",
+            "factor": f"{len(students_out)} estudiante(s) bajo umbral {thr}",
+            "action": "Selecciona un estudiante para armar PDM verificable.",
+        })
+
+    return {
+        "scope": "curso" if grupo else "todos",
+        "grupo": grupo or None,
+        "period": {
+            "id": pid,
+            "nombre": period.get("nombre") if period else None,
+        },
+        "sie": policy,
+        "pending_learnings": sorted(
+            {
+                a.get("asignatura")
+                for a in activities_set.values()
+                if a.get("asignatura")
+            }
+        ),
+        "available_activities": list(activities_set.values())[:12],
+        "students": students_out[:40],
+        "students_count": len(students_out),
+        "pending_grades_count": pending_total,
+        "records_updated_at": _records_updated_at(notes),
+        "alerts": alerts,
+        "note": policy["note"],
+        "no_auto_promotion": True,
+    }
+
+
+def propose_plan_review(
+    db: Session, *, row: TaPlan,
+) -> Dict[str, Any]:
+    """Compara evidencias del plan y propone continuar / ajustar / cerrar."""
+    evidences = (
+        db.query(TaEvidence)
+        .filter(
+            TaEvidence.institution_id == row.institution_id,
+            TaEvidence.iddocente == row.iddocente,
+        )
+        .order_by(TaEvidence.id.desc())
+        .all()
+    )
+    linked = [e for e in evidences if e.plan_id == row.id]
+    related = []
+    student = (row.student_ref or "").strip().lower()
+    learning_tokens = [
+        token
+        for token in str(row.learning or "").lower().replace(",", " ").split()
+        if len(token) > 4
+    ]
+    for e in evidences:
+        if e in linked:
+            continue
+        blob = " ".join(
+            str(x or "")
+            for x in (
+                e.competence, e.contribution, e.criterion,
+                e.description, e.observed_result,
+            )
+        ).lower()
+        if student and student in blob:
+            related.append(e)
+        elif learning_tokens and any(token in blob for token in learning_tokens):
+            related.append(e)
+
+    factors: List[str] = []
+    expected = (row.expected_evidence or "").strip()
+    validated = [e for e in linked if e.status == "validada"]
+    in_review = [e for e in linked if e.status in {"por_revisar", "vinculada"}]
+    returned = [e for e in linked if e.status == "devuelta"]
+
+    if validated:
+        factors.append(f"{len(validated)} evidencia(s) validada(s) vinculada(s) al plan.")
+    if in_review:
+        factors.append(f"{len(in_review)} evidencia(s) aún por revisar.")
+    if returned:
+        factors.append(f"{len(returned)} evidencia(s) devuelta(s).")
+    if not linked and related:
+        factors.append(
+            f"{len(related)} evidencia(s) relacionada(s) por estudiante/aprendizaje, "
+            "sin vínculo explícito al plan."
+        )
+    if not linked and not related:
+        factors.append("No hay evidencias vinculadas ni claramente relacionadas.")
+
+    today = _now().date()
+    overdue = bool(row.review_date and row.review_date < today)
+    if overdue:
+        factors.append(f"Fecha de revisión vencida ({row.review_date.isoformat()}).")
+
+    if validated and not returned:
+        proposal = "cerrar"
+        rationale = (
+            "Hay evidencia validada del apoyo. Puedes cerrar si el resultado "
+            "observado cubre la evidencia esperada."
+        )
+    elif returned or (overdue and not linked):
+        proposal = "ajustar"
+        rationale = (
+            "Conviene ajustar la meta o la actividad: hay devoluciones o "
+            "no hay evidencia a tiempo."
+        )
+    else:
+        proposal = "continuar"
+        rationale = (
+            "Mantén el apoyo y registra avance. Aún falta evidencia suficiente "
+            "para cerrar."
+        )
+
+    def _ev_out(e: TaEvidence) -> Dict[str, Any]:
+        return {
+            "id": e.id,
+            "status": e.status,
+            "competence": e.competence,
+            "contribution": e.contribution,
+            "observed_result": e.observed_result,
+            "plan_id": e.plan_id,
+        }
+
+    return {
+        "plan_id": row.id,
+        "kind": row.kind,
+        "kind_label": PLAN_KINDS.get(row.kind, row.kind),
+        "proposal": proposal,
+        "rationale": rationale,
+        "factors": factors,
+        "expected_evidence": expected,
+        "evidences": {
+            "linked": [_ev_out(e) for e in linked[:8]],
+            "related": [_ev_out(e) for e in related[:8]],
+        },
+        "actions": ["continuar", "ajustar", "cerrar"],
+        "note": (
+            "Propuesta orientativa: el docente decide. No se emite conclusión "
+            "ni promoción automática."
+        ),
+    }
+
+
+def share_plan(
+    db: Session,
+    *,
+    row: TaPlan,
+    channel: str = "familia",
+    recipient: Optional[str] = None,
+    approve: bool = False,
+) -> Dict[str, Any]:
+    """Prepara borrador de compartición por canal habilitado (sin envío automático)."""
+    channel_norm = (channel or "familia").strip().lower()
+    allowed = {"familia", "coordinacion", "correo", "whatsapp", "institucional"}
+    if channel_norm not in allowed:
+        raise ValueError(
+            f"Canal no habilitado. Usa: {', '.join(sorted(allowed))}."
+        )
+    who = (recipient or row.student_ref or "familia / responsable").strip()
+    body = (
+        f"Plan de mejoramiento ({PLAN_KINDS.get(row.kind, row.kind)})\n"
+        f"Estudiante/asunto: {row.student_ref or '—'}\n"
+        f"Título: {row.title}\n"
+        f"Aprendizaje por fortalecer: {row.learning}\n"
+        f"Punto de partida: {row.starting_point}\n"
+        f"Meta: {row.goal}\n"
+        f"Actividad: {row.activity}\n"
+        f"Apoyo: {row.support}\n"
+        f"Responsable: {row.responsible or 'Docente'}\n"
+        f"Fecha de revisión: {row.review_date.isoformat() if row.review_date else '—'}\n"
+        f"Evidencia esperada: {row.expected_evidence}\n"
+        f"Estado: {row.status}\n"
+        "\nEste mensaje es un borrador. Requiere aprobación del docente; "
+        "no se envía automáticamente."
+    )
+    draft = create_notification_draft(
+        db,
+        iddocente=row.iddocente,
+        institution_id=row.institution_id,
+        channel=channel_norm,
+        recipients=[{"name": who, "role": "destinatario"}],
+        body=body,
+    )
+    result = dict(row.result or {})
+    result["share"] = {
+        "notification_id": draft["id"],
+        "channel": channel_norm,
+        "recipient": who,
+        "status": draft["status"],
+        "shared_at": _now().isoformat(),
+        "approved": bool(approve),
+    }
+    row.result = result
+    if row.status == "borrador":
+        row.status = "en_revision"
+    db.flush()
+    return {
+        "plan": _plan_out(row),
+        "draft": draft,
+        "channel": channel_norm,
+        "note": (
+            "Borrador listo en el canal habilitado. El docente revisa y aprueba "
+            "el envío; no hay envío automático."
+        ),
+    }
 
 
 def review_plan(
@@ -1492,10 +2464,30 @@ def review_plan(
         raise ValueError("Acción inválida. Usa: continuar, ajustar o cerrar.")
     if not (note or "").strip():
         raise ValueError("La revisión requiere observación o evidencia.")
-    if action == "cerrar" and not evidence_id:
-        raise ValueError("Cerrar un plan requiere vincular una evidencia.")
+    if action == "cerrar":
+        if not evidence_id:
+            raise ValueError("Cerrar un plan requiere vincular una evidencia.")
+        evidence = db.get(TaEvidence, int(evidence_id))
+        if (
+            evidence is None
+            or evidence.institution_id != row.institution_id
+            or evidence.iddocente != row.iddocente
+        ):
+            raise ValueError("La evidencia no existe o no pertenece a este docente.")
+        evidence.plan_id = row.id
+        if not evidence.observed_result:
+            evidence.observed_result = note
+        if evidence.status in {"sugerida", "vinculada"}:
+            evidence.status = "por_revisar"
     row.status = "cerrado" if action == "cerrar" else "en_revision"
-    row.result = {"action": action, "note": note, "evidence_id": evidence_id}
+    prev = dict(row.result or {})
+    row.result = {
+        **prev,
+        "action": action,
+        "note": note,
+        "evidence_id": evidence_id,
+        "reviewed_at": _now().isoformat(),
+    }
     db.flush()
     return _plan_out(row)
 

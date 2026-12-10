@@ -4,6 +4,7 @@ Aislado del agente Mao: usa tablas ta_* y no modifica /chat/teacher.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from typing import Any, Optional
@@ -106,11 +107,20 @@ async def get_session(
 async def day(payload: ta_schemas.DayRequest):
     actor = _actor(payload)
     _assert_teacher(actor, payload.iddocente)
-    with ta_session(payload.db_url) as db:
-        return ta.build_day(
-            db, iddocente=payload.iddocente, institution_id=_inst(actor),
-            db_url=payload.db_url, period_id=payload.period_id, now=payload.now,
-        )
+
+    def _run():
+        with ta_session(payload.db_url) as db:
+            return ta.build_day(
+                db,
+                iddocente=payload.iddocente,
+                institution_id=_inst(actor),
+                db_url=payload.db_url,
+                period_id=payload.period_id,
+                now=payload.now,
+            )
+
+    # build_day toca Postgres síncrono; no bloquear el event loop de uvicorn.
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/tasks/{task_id}/actions")
@@ -211,16 +221,32 @@ async def get_draft(
 async def draft_action(draft_id: int, payload: ta_schemas.DraftActionRequest):
     actor = _actor(payload)
     assert_can_write(actor)
-    with ta_session(payload.db_url) as db:
-        draft = _get_draft(db, draft_id, actor)
-        try:
-            result = ta.draft_action(db, draft=draft, action=payload.action, payload=payload.payload)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        _log(db, actor, "draft.action", "draft", draft_id,
-             {"action": payload.action, "payload": payload.payload},
-             {"version": result["version"]}, iddocente=draft.iddocente)
-        return result
+
+    def _run():
+        with ta_session(payload.db_url) as db:
+            draft = _get_draft(db, draft_id, actor)
+            try:
+                result = ta.draft_action(
+                    db,
+                    draft=draft,
+                    action=payload.action,
+                    payload=payload.payload,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _log(
+                db,
+                actor,
+                "draft.action",
+                "draft",
+                draft_id,
+                {"action": payload.action, "payload": payload.payload},
+                {"version": result["version"]},
+                iddocente=draft.iddocente,
+            )
+            return result
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/drafts/{draft_id}/apply")
@@ -697,25 +723,150 @@ async def get_plans(
         )}
 
 
+@router.get("/plans/candidates")
+async def plan_candidates(
+    iddocente: int,
+    db_url: str,
+    user_id: str,
+    role: str = "docente",
+    institution_id: str = "default",
+    period_id: Optional[int] = None,
+    grupo: Optional[str] = None,
+    limit: int = 40,
+):
+    actor = resolve_actor(user_id, role, institution_id)
+    _assert_teacher(actor, iddocente)
+
+    def _run():
+        with ta_session(db_url) as db:
+            return ta.list_plan_candidates(
+                db,
+                institution_id=_inst(actor),
+                iddocente=iddocente,
+                period_id=period_id,
+                grupo=grupo,
+                limit=max(1, min(int(limit or 40), 100)),
+            )
+
+    return await asyncio.to_thread(_run)
+
+
+@router.get("/plans/context")
+async def plan_context(
+    iddocente: int,
+    db_url: str,
+    user_id: str,
+    role: str = "docente",
+    institution_id: str = "default",
+    period_id: Optional[int] = None,
+    grupo: Optional[str] = None,
+    idestumatricula: Optional[int] = None,
+):
+    actor = resolve_actor(user_id, role, institution_id)
+    _assert_teacher(actor, iddocente)
+
+    def _run():
+        with ta_session(db_url) as db:
+            return ta.plan_selection_summary(
+                db,
+                institution_id=_inst(actor),
+                iddocente=iddocente,
+                period_id=period_id,
+                grupo=grupo,
+                idestumatricula=idestumatricula,
+            )
+
+    return await asyncio.to_thread(_run)
+
+
 @router.post("/plans/prepare")
 async def prepare_plan(payload: ta_schemas.PlanPrepare):
     actor = _actor(payload)
     _assert_teacher(actor, payload.iddocente)
     assert_can_write(actor)
-    with ta_session(payload.db_url) as db:
-        try:
-            result = ta.prepare_student_plan(
-                db, institution_id=_inst(actor), iddocente=payload.iddocente,
-                db_url=payload.db_url, student_ref=payload.student_ref,
-                period_id=payload.period_id,
+    if not payload.student_ref and not payload.idestumatricula:
+        raise HTTPException(
+            status_code=400,
+            detail="Indica student_ref o idestumatricula.",
+        )
+
+    def _run():
+        with ta_session(payload.db_url) as db:
+            try:
+                result = ta.prepare_student_plan(
+                    db,
+                    institution_id=_inst(actor),
+                    iddocente=payload.iddocente,
+                    db_url=payload.db_url,
+                    student_ref=payload.student_ref,
+                    idestumatricula=payload.idestumatricula,
+                    period_id=payload.period_id,
+                    focus_activity_id=payload.focus_activity_id,
+                    evaluation_example=payload.evaluation_example,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _log(
+                db,
+                actor,
+                "plan.prepare",
+                "plan",
+                (result.get("plan") or {}).get("id"),
+                {
+                    "student_ref": payload.student_ref,
+                    "idestumatricula": payload.idestumatricula,
+                },
+                {"created": bool(result.get("plan"))},
+                iddocente=payload.iddocente,
             )
-        except Exception as exc:
+            return result
+
+    return await asyncio.to_thread(_run)
+
+
+@router.get("/plans/{plan_id}/review-proposal")
+async def plan_review_proposal(
+    plan_id: int,
+    iddocente: int,
+    db_url: str,
+    user_id: str,
+    role: str = "docente",
+    institution_id: str = "default",
+):
+    actor = resolve_actor(user_id, role, institution_id)
+    with ta_session(db_url) as db:
+        row = db.get(TaPlan, plan_id)
+        if row is None or row.institution_id != _inst(actor):
+            raise HTTPException(status_code=404, detail="Plan no encontrado")
+        _assert_teacher(actor, row.iddocente)
+        return ta.propose_plan_review(db, row=row)
+
+
+@router.post("/plans/{plan_id}/share")
+async def plan_share(plan_id: int, payload: ta_schemas.PlanShare):
+    actor = _actor(payload)
+    assert_can_write(actor)
+    with ta_session(payload.db_url) as db:
+        row = db.get(TaPlan, plan_id)
+        if row is None or row.institution_id != _inst(actor):
+            raise HTTPException(status_code=404, detail="Plan no encontrado")
+        _assert_teacher(actor, row.iddocente)
+        try:
+            result = ta.share_plan(
+                db,
+                row=row,
+                channel=payload.channel,
+                recipient=payload.recipient,
+                approve=payload.approve,
+            )
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        _log(db, actor, "plan.prepare", "plan",
-             (result.get("plan") or {}).get("id"),
-             {"student_ref": payload.student_ref},
-             {"created": bool(result.get("plan"))},
-             iddocente=payload.iddocente)
+        _log(
+            db, actor, "plan.share", "plan", plan_id,
+            {"channel": payload.channel},
+            {"notification_id": (result.get("draft") or {}).get("id")},
+            iddocente=row.iddocente,
+        )
         return result
 
 
