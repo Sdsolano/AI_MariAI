@@ -61,6 +61,10 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
+# Llave interna backend -> AI (ver app/copilot/permissions.py)
+from app.copilot.permissions import InternalKeyMiddleware  # noqa: E402
+app.add_middleware(InternalKeyMiddleware)
+
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -78,6 +82,9 @@ async def startup_event():
     """Application startup event"""
     logger.info("MARI AI AGENT - STARTING UP")
     logger.info("="*50)
+
+    from app.copilot.permissions import check_internal_key_config
+    check_internal_key_config()
     
     # Test database connection
     logger.info("🔌 Testing database connection...")

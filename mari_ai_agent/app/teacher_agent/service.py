@@ -5,16 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.copilot import agent as copilot_agent
 from app.copilot import repo as copilot_repo
 from app.copilot.reporting import create_notification_draft
+from app.teacher_agent import priorities as ta_prio
+from app.teacher_agent import context as ta_context_module
+from app.teacher_agent.context import local_today
 from app.teacher_agent.db import session as ta_session
+from app.teacher_agent.evidence_states import EVIDENCE_TO_REVIEW, REVIEW_DECISIONS
 from app.teacher_agent.verification import verify_draft as verify_draft_engine
 from app.teacher_agent.models import (
     TaAgreement,
@@ -40,8 +43,25 @@ TASK_ACTIONS = {"hacer_ahora", "recordarme", "ya_lo_resolvi", "no_corresponde", 
 EVIDENCE_STATUSES = {"sugerida", "vinculada", "por_revisar", "validada", "devuelta"}
 
 
+def _local_date(dt: datetime) -> date:
+    """Fecha de calendario en hora de Colombia (naive se asume UTC, como en BD)."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(ta_context_module.CO_TZ).date()
+
+
 def _now() -> datetime:
-    return datetime.utcnow()
+    # UTC con zona explícita; las columnas DateTime guardan el valor sin tzinfo.
+    return datetime.now(timezone.utc)
+
+
+def _naive_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Las columnas DateTime son naive: se guarda y se responde siempre UTC naive."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 def _sig(value: Any) -> str:
@@ -104,7 +124,23 @@ def _add_message(
 
 # ============================ Mi día ============================
 
-def _task_out(row: TaTask) -> Dict[str, Any]:
+ACTION_LABELS = [
+    {"id": "hacer_ahora", "label": "Hacer ahora"},
+    {"id": "recordarme", "label": "Recordarme después"},
+    {"id": "ya_lo_resolvi", "label": "Ya lo resolví", "requires_note": True},
+    {"id": "no_corresponde", "label": "No corresponde", "requires_note": True},
+    {"id": "por_que", "label": "¿Por qué aparece?"},
+]
+SOURCE_LABELS = {
+    "desempeno": "Notas del periodo", "planilla": "Planilla de notas",
+    "poa": "POA", "agenda": "Agenda y familias", "evidencias": "Evidencias docentes",
+    "calendario": "Calendario institucional", "regla": "Regla institucional",
+}
+
+
+def _task_out(row: TaTask, today: Optional[date] = None) -> Dict[str, Any]:
+    today = today or local_today()
+    due = ta_prio.due_info(row.due_date, today)
     return {
         "id": row.id,
         "type": row.task_type,
@@ -113,14 +149,26 @@ def _task_out(row: TaTask) -> Dict[str, Any]:
         "status": row.status,
         "priority": row.priority,
         "due_date": row.due_date.isoformat() if row.due_date else None,
+        # period_end | oldest_pending | commitment | None: qué significa due_date.
+        "due_kind": (row.evidence or {}).get("due_kind")
+        or ("commitment" if row.task_type == "poa" else None),
+        "overdue": due["overdue"],
+        "days_to_due": due["days_to_due"],
         "impact": row.impact,
         "source": {"type": row.source_type, "ref": row.source_ref},
+        "origin": {
+            "label": SOURCE_LABELS.get(row.source_type or "", row.source_type),
+            "ref": row.source_ref,
+            "items": (row.evidence or {}).get("items") or [],
+        },
         "evidence": row.evidence,
         "steps": row.steps,
         "result": row.result,
         "remind_at": row.remind_at.isoformat() if row.remind_at else None,
         "resolution_note": row.resolution_note,
+        "next": ta_prio.next_target(row.task_type),
         "actions": ["hacer_ahora", "recordarme", "ya_lo_resolvi", "no_corresponde", "por_que"],
+        "action_labels": ACTION_LABELS,
     }
 
 
@@ -153,7 +201,22 @@ def _upsert_task(
     existing.evidence = {**evidence, "_sig": new_sig}
     existing.steps = fields.get("steps", existing.steps)
     existing.source_ref = fields.get("source_ref", existing.source_ref)
-    if old_sig != new_sig and existing.status in {"cerrada", "descartada"}:
+    metric = evidence.get("metric")
+    if metric is not None:
+        # Prioridad nativa: lo que el docente resolvió o descartó no reaparece.
+        # Se reabre («resuelta» o «descartada») solo si la condición empeora:
+        # más casos que al cerrarla O casos nuevos (se compara la identidad de
+        # estudiantes/actividades, no solo el conteo), o si la cerró el propio
+        # sistema porque dejó de aplicar.
+        if existing.status in {"cerrada", "descartada"}:
+            res = existing.result or {}
+            if (existing.status == "cerrada" and res.get("auto_closed")) or ta_prio.worsened(
+                evidence, res
+            ):
+                existing.status = "sugerida"
+                existing.result = {}
+                existing.resolution_note = None
+    elif old_sig != new_sig and existing.status in {"cerrada", "descartada"}:
         existing.status = "sugerida"
     db.flush()
     return existing
@@ -189,52 +252,10 @@ def _task_from_alert(
     )
 
 
-def _permanent_cards(
-    ctx: Dict[str, Any], *, iddocente: int, poa_pending: int, appointments_pending: int,
-    evidence_pending: int,
-) -> List[Dict[str, Any]]:
-    at_risk = (ctx.get("ultimo_periodo_vigente") or {}).get("at_risk") or {}
-    low = (ctx.get("ultimo_periodo_vigente") or {}).get("low_notes") or {}
-    pending = (ctx.get("ultimo_periodo_vigente") or {}).get("pending") or {}
-    includes = []
-    includes.append({
-        "id": "preparar_clase",
-        "title": "Preparar mi próxima clase",
-        "detail": "Contexto, secuencia, guía y rúbrica.",
-        "action": "iniciar_flujo",
-        "prompt": "Ayúdame a preparar mi clase",
-    })
-    includes.append({
-        "id": "acompanar_grupo",
-        "title": "Acompañar a mi grupo",
-        "detail": (
-            f"{at_risk.get('count', 0)} en riesgo · "
-            f"{low.get('estudiantes_con_nota_baja', 0)} con notas bajas · "
-            f"{pending.get('count', 0)} registros pendientes"
-        ),
-        "action": "ver_estudiantes",
-        "prompt": "¿Qué estudiantes necesitan atención?",
-    })
-    includes.append({
-        "id": "compromisos",
-        "title": "Organizar mis compromisos",
-        "detail": f"{poa_pending} del POA · {appointments_pending} citas por confirmar",
-        "action": "ver_poa",
-        "prompt": "Muéstrame mis compromisos del POA",
-    })
-    includes.append({
-        "id": "evaluacion",
-        "title": "Preparar mi evaluación",
-        "detail": f"{evidence_pending} evidencias por revisar",
-        "action": "ver_evidencias",
-        "prompt": "Muéstrame mi carpeta de evidencias",
-    })
-    return includes
-
-
 def _light_day_context(
     db: Session, *, iddocente: int, institution_id: str,
-    period_id: Optional[int], today: date,
+    period_id: Optional[int], today: date, threshold: float = 3.0,
+    loads: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Contexto rápido para Mi día.
 
@@ -246,32 +267,55 @@ def _light_day_context(
 
     period = copilot_agent.resolve_teacher_period(db, iddocente, period_id)
     pid = int(period["id"]) if period else period_id
-    subjects = copilot_repo.teacher_subjects(db, iddocente)
+    subjects = loads if loads is not None else copilot_repo.teacher_subjects(db, iddocente)
 
-    pending_count = 0
+    from app.teacher_agent import pending as ta_pending
+
+    # ``None`` = «no se pudo calcular» (nunca un 0 falso).
+    pending_count: Optional[int] = 0
+    pending_students: Optional[int] = 0
+    pending_rows: List[Dict[str, Any]] = []
+    at_risk: List[Dict[str, Any]] = []
+    # Distingue «la condición ya no se cumple» de «la consulta de origen falló»:
+    # un error transitorio no debe cerrar prioridades abiertas con nota falsa.
+    errors = {"pending": False, "risk": False, "low_notes": False, "alerts": False}
     try:
-        pending_rows = copilot_repo.pending_by_activity(
-            db, iddocente, today, period_id=pid
+        # Fuente única (misma que Seguimiento y el detalle del estudiante).
+        canonical = ta_pending.pending_rows(
+            db, iddocente=iddocente, today=today, period_id=pid, raise_errors=True,
         )
-        pending_count = sum(int(r.get("pendientes") or 0) for r in pending_rows)
+        pending_rows = ta_pending.by_activity(canonical)
+        pending_count = len(canonical)
+        pending_students = len({int(r["sid"]) for r in canonical})
     except Exception as exc:  # noqa: BLE001 — degradar tarjeta, no tumbar /day
+        errors["pending"] = True
+        pending_count = pending_students = None
         logger.warning("day pending stats failed: %s", exc)
 
-    at_risk_count = 0
-    low_notes_count = 0
+    at_risk_count: Optional[int] = 0
+    low_notes_count: Optional[int] = 0
     try:
         at_risk = copilot_repo.students_below_threshold(
-            db, iddocente, period_id=pid
+            db, iddocente, threshold=threshold, period_id=pid, raise_errors=True,
+        ) or []
+        at_risk_count = len(at_risk)
+    except Exception as exc:  # noqa: BLE001
+        errors["risk"] = True
+        at_risk_count = None
+        logger.warning("day risk stats failed: %s", exc)
+    try:
+        low = copilot_repo.low_grade_summary(
+            db, iddocente, period_id=pid, threshold=threshold, raise_errors=True,
         )
-        at_risk_count = len(at_risk or [])
-        low = copilot_repo.low_grade_summary(db, iddocente, period_id=pid)
         low_notes_count = int(
             (low or {}).get("estudiantes_con_nota_baja")
             or (low or {}).get("count")
             or 0
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("day risk stats failed: %s", exc)
+        errors["low_notes"] = True
+        low_notes_count = None
+        logger.warning("day low-notes stats failed: %s", exc)
 
     alerts: List[Dict[str, Any]] = []
     try:
@@ -283,6 +327,7 @@ def _light_day_context(
         )
         alerts = list(recos.get("recommendations") or [])[:8]
     except Exception as exc:  # noqa: BLE001
+        errors["alerts"] = True
         logger.warning("day recommendations failed: %s", exc)
 
     return {
@@ -303,6 +348,10 @@ def _light_day_context(
         ),
         "institucion": {"id": institution_id, "limites": []},
         "alertas": {"items": alerts},
+        "_raw": {
+            "pending_rows": pending_rows, "at_risk": at_risk,
+            "pending_students": pending_students, "period": period, "subjects": subjects, "errors": errors,
+        },
         "ultimo_periodo_vigente": {
             "at_risk": {"count": at_risk_count},
             "low_notes": {"estudiantes_con_nota_baja": low_notes_count},
@@ -315,20 +364,115 @@ def build_day(
     db: Session, *, iddocente: int, institution_id: str, db_url: str,
     period_id: Optional[int] = None, now: Optional[date] = None,
 ) -> Dict[str, Any]:
-    today = now or datetime.utcnow().date()
+    today = now or local_today()
+    policy = resolve_sie_policy(db, institution_id)
+    threshold = float(policy["threshold"])
+    from app.teacher_agent import context as ta_ctx
+
+    loads = ta_ctx.teacher_loads(db, iddocente)
     ctx = _light_day_context(
         db,
         iddocente=iddocente,
         institution_id=institution_id,
         period_id=period_id,
         today=today,
+        threshold=threshold,
+        loads=loads,
     )
     pid = (ctx.get("periodo") or {}).get("id") or period_id
+    raw = ctx.get("_raw") or {}
+
+    appointments_rows = (
+        db.query(TaAppointment)
+        .filter(
+            TaAppointment.institution_id == institution_id,
+            TaAppointment.iddocente == iddocente,
+            TaAppointment.status.in_(["borrador", "propuesta"]),
+        )
+        .all()
+    )
+    appointments_pending = len(appointments_rows)
+    evidence_rows = (
+        db.query(TaEvidence)
+        .filter(
+            TaEvidence.institution_id == institution_id,
+            TaEvidence.iddocente == iddocente,
+            TaEvidence.status.in_(EVIDENCE_TO_REVIEW),
+        )
+        .all()
+    )
+    evidence_pending = len(evidence_rows)
+    low_ok = True
+    try:
+        low_activities = ta_prio.low_notes_by_activity(
+            db, iddocente, pid, threshold, raise_errors=True
+        )
+    except Exception as exc:  # noqa: BLE001 — no cerrar prioridades por un fallo transitorio
+        logger.warning("day low notes failed: %s", exc)
+        low_activities = []
+        low_ok = False
+        raw.setdefault("errors", {})["low_notes"] = True
+
+    # --- Prioridades nativas a partir de datos reales (idempotentes) ---
+    candidates = ta_prio.compute_native_candidates(
+        today=today,
+        period=raw.get("period") or ta_prio.period_row(db, pid),
+        threshold=threshold,
+        threshold_source=(
+            "SIE vigente" if policy.get("source") != "default"
+            else "referencia local provisional; sin regla SIE cargada"
+        ),
+        at_risk=raw.get("at_risk") or [],
+        pending_rows=raw.get("pending_rows") or [],
+        low_activities=low_activities,
+        appointments_pending=[
+            {"cita": a.id, "estudiante": a.student_ref, "motivo": a.reason,
+             "estado": a.status}
+            for a in appointments_rows
+        ],
+        evidence_pending=[
+            {"evidencia": e.id, "competencia": e.competence,
+             "contribucion": e.contribution, "estado": e.status}
+            for e in evidence_rows
+        ],
+    )
+    active_keys = set()
+    for cand in candidates:
+        active_keys.add(cand["dedup_key"])
+        _upsert_task(
+            db, institution_id=institution_id, iddocente=iddocente,
+            status="sugerida", result={}, **cand,
+        )
+    # Si una consulta de origen falló no se sabe si la condición sigue vigente:
+    # se omite su retiro en vez de cerrarla con una nota falsa.
+    raw_errors = raw.get("errors") or {}
+    skip_kinds = set()
+    if raw_errors.get("pending"):
+        skip_kinds.add("registros_pendientes")
+    if raw_errors.get("risk"):
+        skip_kinds.add("riesgo_academico")
+    if not low_ok:
+        skip_kinds.add("notas_bajas")
+    ta_prio.retire_stale_native(
+        db, tasks_model=TaTask, institution_id=institution_id,
+        iddocente=iddocente, period_id=pid, active_keys=active_keys,
+        skip_kinds=skip_kinds,
+    )
+
+    # Alertas guardadas por el copilot que NO se calculan de forma nativa.
     for alert in (ctx.get("alertas") or {}).get("items") or []:
+        if str(alert.get("kind")) in ta_prio.SUPERSEDED_ALERT_KINDS:
+            continue
         _task_from_alert(
             db, institution_id=institution_id, iddocente=iddocente,
             period_id=pid, alert=alert,
         )
+    # Las alertas reemplazadas por prioridades nativas se retiran para no
+    # duplicar la misma prioridad en Mi día tras la actualización.
+    ta_prio.retire_superseded_alerts(
+        db, tasks_model=TaTask, institution_id=institution_id, iddocente=iddocente,
+        period_id=pid, kinds=ta_prio.SUPERSEDED_ALERT_KINDS,
+    )
 
     # POA tasks as priorities
     poa_rows = (
@@ -347,20 +491,21 @@ def build_day(
             iddocente=iddocente,
             task_type="poa",
             title=poa.title,
-            reason=poa.goal,
+            reason=poa.goal or "Compromiso asignado en el POA.",
             status="sugerida" if poa.status == "pendiente" else "en_preparacion",
             priority=70 if poa.due_date and poa.due_date <= today + timedelta(days=3) else 55,
             due_date=poa.due_date,
-            impact="administrativo",
+            impact="institucional",
             source_type="poa",
             source_ref=f"POA-{poa.id}",
-            evidence={"goal": poa.goal, "steps": poa.steps},
+            evidence={"goal": poa.goal, "steps": poa.steps, "poa_id": poa.id,
+                      "responsable": poa.responsible},
             steps=poa.steps or [],
             result={},
             dedup_key=f"poa:{poa.id}",
         )
 
-    # Keep only active tasks
+    # Activas, del periodo en pantalla y no pospuestas.
     tasks = (
         db.query(TaTask)
         .filter(
@@ -370,30 +515,24 @@ def build_day(
         )
         .all()
     )
-    def sort_key(t: TaTask):
-        due = t.due_date or date.max
-        return (due, -int(t.priority))
-    tasks.sort(key=sort_key)
-    priorities = [_task_out(t) for t in tasks[:3]]
+    now_dt = _now()
+    snoozed = 0
+    visible: List[TaTask] = []
+    for t in tasks:
+        t_period = (t.evidence or {}).get("period_id")
+        if t_period is not None and pid is not None and int(t_period) != int(pid):
+            continue
+        remind = t.remind_at
+        if remind is not None and remind.tzinfo is None:
+            remind = remind.replace(tzinfo=timezone.utc)
+        if remind is not None and remind > now_dt:
+            snoozed += 1
+            continue
+        visible.append(t)
+    visible.sort(key=lambda t: ta_prio.sort_key(t, today))
+    priorities = [_task_out(t, today) for t in visible[:3]]
+    priorities_more = max(0, len(visible) - len(priorities))
 
-    appointments_pending = (
-        db.query(TaAppointment)
-        .filter(
-            TaAppointment.institution_id == institution_id,
-            TaAppointment.iddocente == iddocente,
-            TaAppointment.status.in_(["borrador", "propuesta"]),
-        )
-        .count()
-    )
-    evidence_pending = (
-        db.query(TaEvidence)
-        .filter(
-            TaEvidence.institution_id == institution_id,
-            TaEvidence.iddocente == iddocente,
-            TaEvidence.status.in_(["sugerida", "vinculada", "por_revisar"]),
-        )
-        .count()
-    )
     poa_pending = (
         db.query(TaPoaTask)
         .filter(
@@ -404,7 +543,7 @@ def build_day(
         .count()
     )
 
-    subjects = copilot_repo.teacher_subjects(db, iddocente)
+    subjects = loads
     cargas = []
     seen_loads = set()
     for subject in subjects:
@@ -427,28 +566,72 @@ def build_day(
             }
         )
 
+    from app.teacher_agent import day_extras as ta_day
+    from app.teacher_agent import followup as ta_follow
+
+    drafts = ta_day.day_drafts(db, institution_id=institution_id, iddocente=iddocente)
+    selectors = ta_ctx.build_selectors(
+        db, iddocente=iddocente, today=today, selected_period_id=pid, loads=loads,
+    )
+    profile = ta_ctx.teacher_profile(db, iddocente)
+    # Mismo conjunto canónico que ya calculó el contexto (no se consulta de nuevo).
+    pending_students = raw.get("pending_students")
+    last_records = ta_follow._last_update(
+        db, iddocente=iddocente, period_id=pid, grupo_id=None, asig_id=None,
+    )
+    day_errors = {k: bool(v) for k, v in (raw.get("errors") or {}).items()}
     return {
         "date": today.isoformat(),
+        "date_label": ta_ctx.date_label(today),
+        "teacher": profile,
+        "greeting": profile["saludo"],
         "context": {
             "periodo": ctx.get("periodo"),
             "asignaturas": ctx.get("asignaturas") or [],
             "grupos": ctx.get("grupos") or [],
             "cargas": cargas,
             "limites": (ctx.get("institucion") or {}).get("limites") or [],
+            "selectores": selectors,
         },
         "priorities": priorities,
-        "cards": _permanent_cards(
-            ctx, iddocente=iddocente, poa_pending=poa_pending,
-            appointments_pending=appointments_pending,
-            evidence_pending=evidence_pending,
+        "priorities_more": priorities_more,
+        "cards": ta_day.permanent_cards(
+            ctx, poa_pending=poa_pending, appointments_pending=appointments_pending,
+            evidence_pending=evidence_pending, pending_data_students=pending_students,
+            drafts=drafts, errors=day_errors,
         ),
+        "agenda_hoy": ta_day.agenda_today(
+            db, institution_id=institution_id, iddocente=iddocente, today=today,
+            drafts=drafts,
+        ),
+        "planeacion_evidencias": ta_day.planning_block(
+            db, institution_id=institution_id, iddocente=iddocente,
+        ),
+        "sie": {"umbral": threshold, "fuente_umbral": policy["source"]},
         "counts": {
             "priorities": len(priorities),
+            "priorities_more": priorities_more,
+            "pospuestas": snoozed,
             "poa_pendientes": poa_pending,
             "citas_por_confirmar": appointments_pending,
             "evidencias_por_revisar": evidence_pending,
         },
+        "generated_at": _now().isoformat(),
+        # Corte real de la planilla (última nota registrada), distinto de la hora
+        # en que se generó el resumen.
+        "records_updated_at": ta_ctx.utc_iso(last_records),
+        "records_updated_label": (
+            f"{ta_ctx.date_label(_local_date(last_records))}, {ta_ctx.local_time_label(last_records)}"
+            if last_records else None
+        ),
+        # True = esa fuente falló y su dato se omite (no es un 0).
+        "errors": day_errors,
+        "partial": any(day_errors.values()),
     }
+
+
+# Estados de una tarea (diseño §10): sugerida -> en_preparacion -> en_revision ->
+# aprobada -> ejecutada -> cerrada. «descartada» = el docente dijo «No corresponde».
 
 
 def task_action(
@@ -458,22 +641,35 @@ def task_action(
     if action not in TASK_ACTIONS:
         raise ValueError(f"Acción inválida. Usa: {sorted(TASK_ACTIONS)}")
     if action == "por_que":
+        ev = task.evidence or {}
         return {
             "task": _task_out(task),
             "why": {
+                "text": task.reason,
                 "source": {"type": task.source_type, "ref": task.source_ref},
+                "origin": {
+                    "label": SOURCE_LABELS.get(task.source_type or "", task.source_type),
+                    "ref": task.source_ref,
+                    "items": ev.get("items") or [],
+                    "period": ev.get("period"),
+                },
                 "evidence": task.evidence,
                 "created_at": task.created_at.isoformat() if task.created_at else None,
                 "updated_at": task.updated_at.isoformat() if task.updated_at else None,
                 "actor": actor,
+                "can_dismiss": True,
             },
         }
+    if task.status in {"cerrada", "descartada"}:
+        raise ValueError("Esta prioridad ya está cerrada; no admite más acciones.")
     if action == "hacer_ahora":
-        task.status = "en_preparacion"
+        # No se retrocede una tarea que ya avanzó (en revisión, aprobada, ejecutada).
+        if task.status == "sugerida":
+            task.status = "en_preparacion"
         db.flush()
         return {
             "task": _task_out(task),
-            "next": {"flow": "prepare_class", "prompt": "Ayúdame a preparar mi clase"},
+            "next": {**ta_prio.next_target(task.task_type), "task_id": task.id},
         }
     if action == "recordarme":
         task.remind_at = _now() + timedelta(days=1)
@@ -484,6 +680,11 @@ def task_action(
             raise ValueError("Esta acción requiere un motivo o evidencia.")
         task.status = "cerrada" if action == "ya_lo_resolvi" else "descartada"
         task.resolution_note = note
+        # Se recuerda cuántos casos había al cerrar: solo reaparece si empeora.
+        task.result = {**(task.result or {}),
+                       "closed_metric": (task.evidence or {}).get("metric"),
+                       "closed_ids": (task.evidence or {}).get("ids"),
+                       "closed_by": actor, "closed_at": _now().isoformat()}
         db.flush()
         return {"task": _task_out(task)}
     return {"task": _task_out(task)}
@@ -628,11 +829,34 @@ def answer_guided(
     db: Session, *, session: TaSession, answer: str, option_id: Optional[str],
     note: Optional[str], idempotency_key: Optional[str],
     context_update: Optional[Dict[str, Any]] = None,
+    expected_step: Optional[int] = None,
 ) -> Dict[str, Any]:
     state = dict(session.state or {})
     if state.get("flow") != "prepare_class":
         raise ValueError("La sesión no tiene un flujo de preparación activo.")
+    # Reintento o doble clic tras terminar: devuelve el borrador ya creado, no otro.
+    if state.get("completed") and state.get("draft_id"):
+        existing = db.get(TaDraft, int(state["draft_id"]))
+        if existing is not None:
+            return {
+                "session_id": session.id, "completed": True, "repeated": True,
+                "context": _normalize_class_context(session.context),
+                "context_summary": _context_summary(session.context or {}),
+                "step": {"step": 6, "question": "Revisa y aplica.", "options": [
+                    {"id": "editar", "label": "Editar"},
+                    {"id": "aplicar", "label": "Revisar y guardar"}]},
+                "draft": draft_out(existing),
+            }
     step = int(state.get("step") or 1)
+    # El paso que llegó ya fue respondido (reintento): no avanza otra vez.
+    if expected_step is not None and int(expected_step) != step:
+        q = _guided_question(step, session.context)
+        return {
+            "session_id": session.id, "completed": False, "repeated": True,
+            "step": q, "answers": dict(state.get("answers") or {}),
+            "context": _normalize_class_context(session.context),
+            "context_summary": _context_summary(session.context or {}),
+        }
     answers = dict(state.get("answers") or {})
     spec = GUIDED_STEPS.get(step) or {}
     key = spec.get("key")
@@ -791,6 +1015,8 @@ def _create_sequence_draft(
 
 
 def draft_out(draft: TaDraft) -> Dict[str, Any]:
+    from app.teacher_agent.class_prep import data_summary as class_data_summary
+
     content = draft.content or {}
     return {
         "id": draft.id,
@@ -804,6 +1030,7 @@ def draft_out(draft: TaDraft) -> Dict[str, Any]:
         "student_version": content.get("student_version") or {},
         "sources": draft.source_refs or [],
         "limits": content.get("limits") or [],
+        "data_summary": class_data_summary(draft.source_refs or []),
         "verification": draft.verification or {},
     }
 
@@ -824,6 +1051,8 @@ def draft_action(
 ) -> Dict[str, Any]:
     from app.teacher_agent.class_prep import revise_sequence_content
 
+    if draft.status in {"aprobado", "ejecutado"}:
+        raise ValueError("El borrador ya está guardado: crea una nueva versión para editarlo.")
     content = dict(draft.content or {})
     action = (action or "").strip().lower()
     payload = payload or {}
@@ -867,6 +1096,10 @@ def draft_action(
     # Conserva evidencia/contexto institucional aunque la revisión reescriba el guion.
     draft.content = content
     draft.version = int(draft.version or 1) + 1
+    # El contenido cambió: la verificación anterior ya no vale.
+    draft.verification = {}
+    if draft.status == "en_revision":
+        draft.status = "borrador"
     db.flush()
     return draft_out(draft)
 
@@ -874,9 +1107,16 @@ def draft_action(
 def apply_draft(
     db: Session, *, draft: TaDraft, approve: bool, note: Optional[str],
 ) -> Dict[str, Any]:
+    if draft.status == "ejecutado":
+        raise ValueError("Esta clase ya está registrada como trabajada; no se puede volver a «preparada».")
     verification = verify_draft(
         db, draft=draft, institution_id=draft.institution_id
     )
+    if draft.status == "aprobado" and approve:
+        return {  # reintento: ya estaba guardado
+            "draft": draft_out(draft), "verification": verification,
+            "status": "aprobado", "note": note, "repeated": True,
+        }
     if not approve:
         return {
             "draft": draft_out(draft),
@@ -909,6 +1149,13 @@ def apply_draft(
 def register_execution(
     db: Session, *, draft: TaDraft, note: Optional[str],
 ) -> Dict[str, Any]:
+    if draft.status == "ejecutado":  # reintento idempotente
+        return {"draft": draft_out(draft), "status": "ejecutado", "repeated": True}
+    if draft.status != "aprobado":
+        raise ValueError(
+            "Primero revisa y guarda el borrador: solo una clase preparada y guardada "
+            "puede registrarse como trabajada."
+        )
     if not (note or "").strip():
         raise ValueError("Registrar la aplicación requiere una nota de ejecución.")
     draft.status = "ejecutado"
@@ -945,10 +1192,13 @@ def _evidence_out(row: TaEvidence) -> Dict[str, Any]:
         "evidence_date": row.evidence_date.isoformat() if row.evidence_date else None,
         "cut": row.cut,
         "plan_id": row.plan_id,
+        "support_type": row.support_type,
+        "source_ref": row.source_ref,
         "status": row.status,
         "reviewer": row.reviewer,
         "observations": row.observations,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "reviewed_at": _naive_utc(row.reviewed_at).isoformat() if row.reviewed_at else None,
+        "created_at": _naive_utc(row.created_at).isoformat() if row.created_at else None,
     }
 
 
@@ -966,19 +1216,41 @@ def update_evidence(db: Session, *, row: TaEvidence, status: str, **fields: Any)
     new_kind = (fields.get("kind") or row.kind or "trabajada").lower()
     if new_kind not in {"preparada", "trabajada", "aprendizaje"}:
         raise ValueError("Tipo de evidencia inválido. Usa: preparada, trabajada o aprendizaje.")
+    if row.status == "validada" and status not in {"validada", "devuelta"}:
+        raise ValueError("Una evidencia validada solo puede devolverse con observaciones.")
+    if row.status == "devuelta" and status == "validada":
+        raise ValueError("Una evidencia devuelta debe volver a vincularse o a revisión antes de validarse.")
+    if status == "devuelta" and not (fields.get("observations") or row.observations):
+        raise ValueError("Devolver una evidencia requiere indicar las observaciones.")
     if status == "validada" and not (fields.get("observations") or row.observations):
         raise ValueError("Validar una evidencia requiere observación o criterio verificado.")
     if new_kind == "aprendizaje" and status == "validada" and not (
         fields.get("observed_result") or row.observed_result
     ):
         raise ValueError("Una evidencia de aprendizaje requiere resultado observado.")
+    if fields.get("plan_id") is not None:
+        plan = db.get(TaPlan, fields["plan_id"])
+        if (
+            plan is None
+            or plan.institution_id != row.institution_id
+            or int(plan.iddocente) != int(row.iddocente)
+        ):
+            raise ValueError("El plan indicado no existe o no pertenece a este docente.")
+    previous_status = row.status
     row.status = status
     row.kind = new_kind
+    if status == "validada" or (status == "devuelta" and previous_status != "sugerida"):
+        row.reviewed_at = _now()
+    elif status == "devuelta":
+        row.reviewed_at = None  # descartar una sugerencia propia no es una revisión
+    elif status in {"vinculada", "por_revisar", "sugerida"}:
+        row.reviewed_at = None
     for key in ("observations", "reviewer", "observed_result", "competency_type",
                 "criterion_refs", "evidence_date", "cut", "plan_id"):
         if key in fields and fields[key] is not None:
             setattr(row, key, fields[key])
     db.flush()
+    db.refresh(row)  # mismo valor (naive) que verá cualquier lectura posterior
     return _evidence_out(row)
 
 
@@ -995,7 +1267,7 @@ def list_evidence(db: Session, *, institution_id: str, iddocente: int) -> List[D
 # ============================ agenda / familias ============================
 
 def _proposed_slots(now: Optional[datetime] = None) -> List[str]:
-    base = (now or _now()).date()
+    base = _local_date(now or _now())  # hora de Colombia, no UTC
     slots: List[str] = []
     day = base + timedelta(days=1)
     while len(slots) < 3:
@@ -1160,6 +1432,7 @@ def _poa_out(row: TaPoaTask) -> Dict[str, Any]:
         "id": row.id, "title": row.title, "goal": row.goal, "steps": row.steps,
         "responsible": row.responsible, "due_date": row.due_date.isoformat() if row.due_date else None,
         "status": row.status, "evidence": row.evidence, "approval_required": row.approval_required,
+        "result": row.result,
     }
 
 
@@ -1327,7 +1600,7 @@ def build_reminders(
 ) -> Dict[str, Any]:
     from datetime import date, timedelta
 
-    today = date.today()
+    today = local_today()
     limit = today + timedelta(days=max(1, days))
     items: List[Dict[str, Any]] = []
     for task in (
@@ -1345,10 +1618,10 @@ def build_reminders(
                 "due": task.due_date.isoformat(), "priority": task.priority,
                 "status": task.status,
             })
-        elif task.remind_at and task.remind_at.date() <= limit:
+        elif task.remind_at and _local_date(task.remind_at) <= limit:
             items.append({
                 "kind": "recordatorio", "id": task.id, "title": task.title,
-                "due": task.remind_at.date().isoformat(), "priority": task.priority,
+                "due": _local_date(task.remind_at).isoformat(), "priority": task.priority,
                 "status": task.status,
             })
     for poa in (
@@ -1440,12 +1713,14 @@ def _evidence_group_key(kind: str) -> str:
 
 def evidence_matrix(
     db: Session, *, institution_id: str, iddocente: int,
+    rows: Optional[List[TaEvidence]] = None,
 ) -> Dict[str, Any]:
-    rows = (
-        db.query(TaEvidence)
-        .filter(TaEvidence.institution_id == institution_id, TaEvidence.iddocente == iddocente)
-        .all()
-    )
+    if rows is None:
+        rows = (
+            db.query(TaEvidence)
+            .filter(TaEvidence.institution_id == institution_id, TaEvidence.iddocente == iddocente)
+            .all()
+        )
     groups: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         gtype = row.competency_type or "funcional"
@@ -1605,59 +1880,40 @@ def _pending_grades_for_student(
     period_id: Optional[int] = None,
     limit: int = 12,
 ) -> List[Dict[str, Any]]:
-    """Actividades vencidas sin nota (o con nota NULL) para un estudiante."""
-    sql = """
-        SELECT act.id AS idactividad,
-               act.descripcion AS actividad,
-               a.nombre AS asignatura,
-               act.fechafin_actividad AS fecha,
-               an.nota AS nota,
-               an.id AS nota_id
-        FROM acad_gradosasignaturas ga
-        JOIN acad_actividades act ON act.idgrados_asignatura = ga.id
-        JOIN acad_asignaturas a ON a.id = ga.idasignatura
-        JOIN acad_estumatricula em ON em.idgrados_grupos = ga.idgrados_grupos
-        JOIN acad_matricula_academica ma ON ma.idestumatricula = em.id
-        LEFT JOIN acad_actividades_notas an
-               ON an.idactividad = act.id AND an.idmatricula = ma.id
-        WHERE ga.iddocente = :iddocente
-          AND em.id = :idestumatricula
-          AND COALESCE(ga.estado, 'on') = 'on'
-          AND COALESCE(act.estado, 'on') = 'on'
-          AND COALESCE(em.estado, 'on') = 'on'
-          AND act.fechafin_actividad IS NOT NULL
-          AND act.fechafin_actividad <= CURRENT_DATE
-          AND (an.id IS NULL OR an.nota IS NULL)
+    """Actividades vencidas sin nota (o con nota NULL) para un estudiante.
+
+    Delega en el helper canónico compartido con «Seguimiento» para que los
+    conteos coincidan.
     """
-    params: Dict[str, Any] = {
-        "iddocente": iddocente,
-        "idestumatricula": idestumatricula,
-    }
-    if period_id is not None:
-        sql += " AND act.idperiodo = :period_id"
-        params["period_id"] = period_id
-    sql += " ORDER BY act.fechafin_actividad DESC NULLS LAST LIMIT :limit"
-    params["limit"] = limit
+    from app.teacher_agent.pending import for_student, pending_rows
+
+    rows = pending_rows(
+        db, iddocente=iddocente, today=local_today(), period_id=period_id,
+        idestumatricula=idestumatricula,
+    )
+    return for_student(rows, limit=limit)
+
+
+def _pending_grades_with_count(
+    db: Session, *, iddocente: int, idestumatricula: int,
+    period_id: Optional[int] = None, limit: int = 12,
+) -> Dict[str, Any]:
+    """Detalle (truncado a ``limit``) + conteo CANÓNICO de pendientes del estudiante.
+
+    ``error=True`` = la consulta falló (el conteo es ``None``, no 0).
+    """
+    from app.teacher_agent.pending import count_for_student, for_student, pending_rows
+
     try:
-        with db.begin_nested():
-            rows = db.execute(text(sql), params).mappings().all()
-        return [
-            {
-                "idactividad": r["idactividad"],
-                "actividad": (r["actividad"] or "").strip() or "Actividad sin descripción",
-                "asignatura": r["asignatura"],
-                "fecha": r["fecha"].isoformat() if hasattr(r["fecha"], "isoformat") else r["fecha"],
-                "status": "pendiente",
-                "interpretation": "dato_pendiente",
-            }
-            for r in rows
-        ]
-    except Exception as exc:
-        logger.warning(
-            "pending_grades_for_student failed iddocente=%s student=%s: %s",
-            iddocente, idestumatricula, exc,
+        rows = pending_rows(
+            db, iddocente=iddocente, today=local_today(), period_id=period_id,
+            idestumatricula=idestumatricula, raise_errors=True,
         )
-        return []
+    except Exception:  # noqa: BLE001
+        return {"items": [], "count": None, "truncated": False, "error": True}
+    count = count_for_student(rows, idestumatricula)
+    return {"items": for_student(rows, limit=limit), "count": count,
+            "truncated": count > max(0, int(limit)), "error": False}
 
 
 def _records_updated_at(
@@ -1798,6 +2054,26 @@ def list_plan_candidates(
         db, iddocente, threshold=thr, period_id=pid
     )
     notes = copilot_repo.notes_for_teacher(db, iddocente, period_id=pid)
+    notes_by_student: Dict[int, List[Dict[str, Any]]] = {}
+    for note in notes:
+        sid = note.get("idestumatricula")
+        if sid is None:
+            continue
+        notes_by_student.setdefault(int(sid), []).append(note)
+    from app.teacher_agent.pending import for_student as _pending_for_student
+    from app.teacher_agent.pending import pending_rows as _pending_rows
+
+    pending_by_student: Dict[int, List[Dict[str, Any]]] = {}
+    pending_error = False
+    if at_risk:
+        try:
+            for pending_row in _pending_rows(
+                db, iddocente=iddocente, today=local_today(), period_id=pid,
+                raise_errors=True,
+            ):
+                pending_by_student.setdefault(int(pending_row["sid"]), []).append(pending_row)
+        except Exception:  # noqa: BLE001 — «falló» no es «0 pendientes»
+            pending_error = True
     open_pdm = {
         str(p.student_ref or "").strip().lower()
         for p in db.query(TaPlan).filter(
@@ -1822,24 +2098,24 @@ def list_plan_candidates(
             groups.add(grupo_label)
         if grupo_filter and grupo_filter not in grupo_label.lower():
             continue
+        student_notes = notes_by_student.get(sid, [])
         subjects = _subject_breakdown_from_notes(
-            notes, idestumatricula=sid, threshold=thr,
+            student_notes, idestumatricula=sid, threshold=thr,
         )
         weak_activities = _weak_activities_from_notes(
-            notes, idestumatricula=sid, threshold=thr, limit=5,
+            student_notes, idestumatricula=sid, threshold=thr, limit=5,
         )
         weak = [s["asignatura"] for s in subjects if s["promedio"] < thr]
-        # Pendientes detalle solo en los primeros candidatos (evita N queries lentas).
-        pending: List[Dict[str, Any]] = []
-        if len(items) < 8:
-            pending = _pending_grades_for_student(
-                db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=6,
-            )
+        # ``pending_count`` es canónico para TODOS los candidatos (las filas ya
+        # están en memoria); solo el detalle se trunca a 6 por estudiante.
+        student_pending = pending_by_student.get(sid, [])
+        pending_count: Optional[int] = None if pending_error else len(student_pending)
+        pending = _pending_for_student(student_pending, limit=6)
         alerts = []
         if pending:
             alerts.append({
                 "type": "dato_pendiente",
-                "factor": f"{len(pending)} calificación(es) vacía(s) o sin registrar",
+                "factor": f"{pending_count} calificación(es) vacía(s) o sin registrar",
                 "action": "Revisa y corrige el dato en planilla antes de concluir.",
                 "items": pending[:4],
             })
@@ -1864,7 +2140,9 @@ def list_plan_candidates(
                 "subjects": subjects[:6],
                 "weak_activities": weak_activities,
                 "pending_grades": pending,
-                "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
+                "pending_count": pending_count,
+                "pending_grades_truncated": bool(pending_count and pending_count > len(pending)),
+                "records_updated_at": _records_updated_at(student_notes, idestumatricula=sid),
                 "alerts": alerts,
                 "has_open_plan": name.lower() in open_pdm,
             }
@@ -1883,6 +2161,7 @@ def list_plan_candidates(
         "groups": sorted(groups),
         "count": len(items),
         "items": items,
+        "errors": {"pending": pending_error},
         "records_updated_at": _records_updated_at(notes),
         "note": policy["note"],
         "no_auto_promotion": True,
@@ -2053,7 +2332,10 @@ def prepare_student_plan(
             else "Actividades aplicadas y avance registrado en las materias priorizadas."
         )
     )
-    review = (_now().date() + timedelta(days=7))
+    review = (local_today() + timedelta(days=7))
+    plan_pending = _pending_grades_with_count(
+        db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=8,
+    )
     learning = (
         f"{focus.get('asignatura')}: {focus.get('actividad')}"
         if focus
@@ -2087,9 +2369,8 @@ def prepare_student_plan(
             "weak_activities": weak_activities,
             "focus_activity": focus,
             "evaluation_example": example or None,
-            "pending_grades": _pending_grades_for_student(
-                db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=8,
-            ),
+            "pending_grades": plan_pending["items"],
+            "pending_count": plan_pending["count"],
             "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
         },
     )
@@ -2109,6 +2390,7 @@ def prepare_student_plan(
             "focus_activity": focus,
             "evaluation_example": example or None,
             "pending_grades": (plan.get("source") or {}).get("pending_grades"),
+            "pending_count": (plan.get("source") or {}).get("pending_count"),
             "records_updated_at": (plan.get("source") or {}).get("records_updated_at"),
         },
         "separate_plan_note": (
@@ -2166,22 +2448,24 @@ def plan_selection_summary(
         weak_activities = _weak_activities_from_notes(
             notes, idestumatricula=sid, threshold=thr, limit=8,
         )
-        pending = _pending_grades_for_student(
+        pending_info = _pending_grades_with_count(
             db, iddocente=iddocente, idestumatricula=sid, period_id=pid, limit=20,
         )
+        pending = pending_info["items"]
+        pending_n = pending_info["count"]
         weak_learn = [s["asignatura"] for s in subjects if s["promedio"] < thr]
         alerts: List[Dict[str, Any]] = []
         if pending and not policy["empty_grade_as_zero"]:
             alerts.append({
                 "type": "dato_pendiente",
-                "factor": f"{len(pending)} registro(s) sin calificación",
+                "factor": f"{pending_n} registro(s) sin calificación",
                 "action": "Corrige el dato en planilla; no se interpreta como cero.",
                 "items": pending[:6],
             })
         elif pending and policy["empty_grade_as_zero"]:
             alerts.append({
                 "type": "dato_pendiente_regla_sie",
-                "factor": f"{len(pending)} registro(s) vacíos (regla SIE: vacía como cero)",
+                "factor": f"{pending_n} registro(s) vacíos (regla SIE: vacía como cero)",
                 "action": "Verifica que la regla institucional aplique a este caso.",
                 "items": pending[:6],
             })
@@ -2200,6 +2484,9 @@ def plan_selection_summary(
             "pending_learnings": weak_learn or [s["asignatura"] for s in subjects[:3]],
             "available_activities": weak_activities,
             "pending_grades": pending,
+            "pending_count": pending_n,
+            "pending_grades_truncated": pending_info["truncated"],
+            "errors": {"pending": pending_info["error"]},
             "subjects": subjects,
             "records_updated_at": _records_updated_at(notes, idestumatricula=sid),
             "alerts": alerts,
@@ -2236,10 +2523,24 @@ def plan_selection_summary(
             }
         )
 
-    missing = copilot_repo.missing_notes_summary(
-        db, iddocente, period_id=pid, cutoff=_now().date(),
-    )
-    pending_total = int(missing.get("registros") or 0)
+    # Misma fuente canónica que Mi día y Seguimiento (pending.pending_rows).
+    from app.teacher_agent.pending import pending_rows as _canonical_pending
+
+    pending_error = False
+    pending_total: Optional[int] = 0
+    try:
+        pending_scope = _canonical_pending(
+            db, iddocente=iddocente, today=local_today(), period_id=pid,
+            raise_errors=True,
+        )
+        if grupo_filter:
+            pending_scope = [
+                r for r in pending_scope
+                if grupo_filter in f"{r.get('grado') or ''} {r.get('grupo') or ''}".lower()
+            ]
+        pending_total = len(pending_scope)
+    except Exception:  # noqa: BLE001
+        pending_error, pending_total = True, None
 
     alerts = []
     if pending_total:
@@ -2274,6 +2575,7 @@ def plan_selection_summary(
         "students": students_out[:40],
         "students_count": len(students_out),
         "pending_grades_count": pending_total,
+        "errors": {"pending": pending_error},
         "records_updated_at": _records_updated_at(notes),
         "alerts": alerts,
         "note": policy["note"],
@@ -2295,6 +2597,7 @@ def propose_plan_review(
         .all()
     )
     linked = [e for e in evidences if e.plan_id == row.id]
+    linked_ids = {e.id for e in linked}
     related = []
     student = (row.student_ref or "").strip().lower()
     learning_tokens = [
@@ -2303,7 +2606,7 @@ def propose_plan_review(
         if len(token) > 4
     ]
     for e in evidences:
-        if e in linked:
+        if e.id in linked_ids:
             continue
         blob = " ".join(
             str(x or "")
@@ -2337,7 +2640,7 @@ def propose_plan_review(
     if not linked and not related:
         factors.append("No hay evidencias vinculadas ni claramente relacionadas.")
 
-    today = _now().date()
+    today = local_today()
     overdue = bool(row.review_date and row.review_date < today)
     if overdue:
         factors.append(f"Fecha de revisión vencida ({row.review_date.isoformat()}).")

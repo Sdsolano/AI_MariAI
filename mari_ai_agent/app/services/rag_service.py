@@ -60,7 +60,9 @@ class RAGService:
                         )
                         self.vector_stores[grade] = vectordb
                         logger.info(f"✅ Loaded vector store for grade: {grade}")
-                    except Exception as e:
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except BaseException as e:  # chromadb's rust bindings raise PanicException (BaseException)
                         logger.warning(f"⚠️ Could not load vector store for grade {grade}: {e}")
                         
             # If no stores found, create a default one

@@ -1,7 +1,7 @@
 """Modelos del nuevo agente docente (tablas ta_*, aisladas del agente Mao)."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import (
@@ -23,7 +23,7 @@ class TeacherAgentBase(DeclarativeBase):
 
 
 def _now() -> datetime:
-    return datetime.utcnow()
+    return datetime.now(timezone.utc)
 
 
 class TaSession(TeacherAgentBase):
@@ -126,6 +126,9 @@ class TaEvidence(TeacherAgentBase):
     status: Mapped[str] = mapped_column(String(30), default="sugerida", index=True)
     reviewer: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     observations: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    support_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    source_ref: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 

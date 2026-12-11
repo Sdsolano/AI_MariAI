@@ -1,8 +1,7 @@
 """Cobertura de verificación, evidencias tipadas, matriz, planes y auditoría."""
 from __future__ import annotations
 
-TEACHER = 37
-USER = str(TEACHER)
+from tests.teacher_agent._teacher import TEACHER, USER
 
 
 def _actor(**extra):
@@ -67,15 +66,15 @@ def test_evidence_kind_learning_requires_observed_result(client, db_url, institu
 
     invalid = client.patch(
         f"/api/v1/teacher-agent/evidence/{evidence_id}",
-        json={**_actor(institution_id=institution), "db_url": db_url,
-              "status": "validada", "observations": "Cumple"},
+        json={**_actor(institution_id=institution, user_id="9001", role="coordinacion"),
+              "db_url": db_url, "status": "validada", "observations": "Cumple"},
     )
     assert invalid.status_code == 400
 
     valid = client.patch(
         f"/api/v1/teacher-agent/evidence/{evidence_id}",
-        json={**_actor(institution_id=institution), "db_url": db_url,
-              "status": "validada", "observations": "Cumple",
+        json={**_actor(institution_id=institution, user_id="9001", role="coordinacion"),
+              "db_url": db_url, "status": "validada", "observations": "Cumple",
               "observed_result": "Resuelve sin apoyo"},
     )
     assert valid.status_code == 200
@@ -179,3 +178,28 @@ def test_audit_logs_task_actions(client, db_url, institution):
     )
     assert audit.status_code == 200
     assert any(e["action"] == "task.recordarme" for e in audit.json()["events"])
+
+
+def test_class_prep_honors_sie_threshold(monkeypatch):
+    """El diagnóstico de clase usa el umbral recibido (SIE), no un 3.0 fijo."""
+    from app.copilot import repo as copilot_repo
+    from app.teacher_agent import class_prep
+
+    notes = [
+        {"asignatura": "Matemáticas", "nota": 4.0, "actividad": "Taller",
+         "idestumatricula": 1},
+        {"asignatura": "Matemáticas", "nota": 4.6, "actividad": "Taller",
+         "idestumatricula": 2},
+        {"asignatura": "Matemáticas", "nota": 2.5, "actividad": "Quiz",
+         "idestumatricula": 3},
+    ]
+    monkeypatch.setattr(copilot_repo, "notes_for_teacher", lambda *a, **k: notes)
+    with_five = class_prep._performance_snapshot(
+        None, iddocente=1, period_id=None, asignatura="Matemáticas", ga_ids=[],
+        threshold=5.0,
+    )
+    with_default = class_prep._performance_snapshot(
+        None, iddocente=1, period_id=None, asignatura="Matemáticas", ga_ids=[],
+    )
+    assert with_five["notas_bajas"] == 3
+    assert with_default["notas_bajas"] == 1

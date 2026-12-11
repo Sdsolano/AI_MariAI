@@ -47,6 +47,9 @@ _MIGRATIONS = [
     "ALTER TABLE ta_evidence ADD COLUMN IF NOT EXISTS plan_id INTEGER",
     "ALTER TABLE ta_appointments ADD COLUMN IF NOT EXISTS guardian_authorized BOOLEAN DEFAULT FALSE",
     "ALTER TABLE ta_drafts ADD COLUMN IF NOT EXISTS verification JSON DEFAULT '{}'",
+    "ALTER TABLE ta_evidence ADD COLUMN IF NOT EXISTS support_type VARCHAR(40)",
+    "ALTER TABLE ta_evidence ADD COLUMN IF NOT EXISTS source_ref VARCHAR(120)",
+    "ALTER TABLE ta_evidence ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP",
 ]
 
 

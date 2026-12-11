@@ -421,6 +421,7 @@ def students_below_threshold(
     iddocente: int,
     threshold: float = 3.0,
     period_id: Optional[int] = None,
+    raise_errors: bool = False,
 ) -> List[Dict[str, Any]]:
     """Estudiantes bajo un umbral de desempeño para un docente.
 
@@ -449,6 +450,8 @@ def students_below_threshold(
         JOIN estu_estudiantes e ON e.id = em.idestudiante
         WHERE ga.iddocente = :iddocente
           AND an.nota IS NOT NULL
+          AND COALESCE(ga.estado,'on') = 'on' AND COALESCE(act.estado,'on') = 'on'
+          AND COALESCE(em.estado,'on') = 'on'
     """
     params: Dict[str, Any] = {"iddocente": iddocente, "threshold": threshold}
     if period_id is not None:
@@ -479,6 +482,8 @@ def students_below_threshold(
         logging.warning(
             "students_below_threshold failed for iddocente=%s: %s", iddocente, e
         )
+        if raise_errors:
+            raise
         return []
 
 
@@ -487,6 +492,7 @@ def low_grade_summary(
     iddocente: int,
     period_id: Optional[int] = None,
     threshold: float = 3.0,
+    raise_errors: bool = False,
 ) -> Dict[str, int]:
     """Difference between low individual grades and students at risk.
 
@@ -523,6 +529,8 @@ def low_grade_summary(
         import logging
 
         logging.warning("low_grade_summary failed for iddocente=%s: %s", iddocente, e)
+        if raise_errors:
+            raise
         return {"notas_validas": 0, "notas_bajas": 0, "estudiantes_con_nota_baja": 0}
 
 

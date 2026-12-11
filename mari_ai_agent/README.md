@@ -28,6 +28,13 @@ ACADEMIC_DB_PASSWORD=your_db_password
 API_KEY=your_openai_api_key
 OPENAI_API_KEY=your_openai_api_key
 
+# Internal key backend -> AI (misma variable en el backend EduApp y en esta AI;
+# guardarla en un secret, nunca en el repo). Exigida cuando ENVIRONMENT=production:
+# sin ella la AI responde 503 en /api/v1/* (salvo health) y registra un error al arrancar.
+# En desarrollo sin la variable se acepta todo (con warning).
+
+TEACHER_AGENT_INTERNAL_KEY=<definir en el secret del despliegue>
+
 # Application Configuration
 
 ENVIRONMENT=development

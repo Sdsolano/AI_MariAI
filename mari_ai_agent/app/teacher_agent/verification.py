@@ -1,6 +1,7 @@
 """Verificación pedagógica previa del borrador, con fuentes y reglas vigentes."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from sqlalchemy.orm import Session
@@ -96,6 +97,50 @@ def verify_draft(
         level="warning",
     ))
 
+    # Correspondencia propósito <-> actividades <-> evaluación.
+    # Las actividades pueden venir de la versión estudiante, de los problemas de
+    # la secuencia o de lo que el docente «hace» / «describe» / «dice» en cada momento.
+    activities = list(student.get("activities") or [])
+    for step in sequence:
+        activities += [p for p in (step.get("problemas") or []) if p]
+        hacer = step.get("hacer")
+        if isinstance(hacer, str):
+            hacer = [hacer]
+        activities += [h for h in (hacer or []) if str(h or "").strip()]
+        for key in ("descripcion", "decir"):
+            if str(step.get(key) or "").strip():
+                activities.append(step[key])
+    activities = [a for a in activities if a]
+    aligned = bool(purpose) and bool(activities) and eval_ok
+    missing_parts = [
+        name for name, ok in (
+            ("propósito", bool(purpose)), ("actividades", bool(activities)),
+            ("evaluación", eval_ok),
+        ) if not ok
+    ]
+    # Sin actividades derivables es una advertencia (no bloquea el guardado):
+    # propósito y evaluación ya tienen su propio check bloqueante.
+    only_activities_missing = missing_parts == ["actividades"]
+    checks.append(_check(
+        "alineacion", "Propósito, actividades y evaluación",
+        aligned,
+        "El propósito, las actividades y la evaluación están presentes y se pueden contrastar."
+        if aligned else "Falta: " + ", ".join(missing_parts) + ".",
+        level="warning" if only_activities_missing else "blocking",
+    ))
+
+    # Recursos: la secuencia declara materiales o los recursos disponibles quedan por confirmar.
+    materials = sorted({
+        str(m) for step in sequence for m in (step.get("materiales") or []) if m
+    })
+    checks.append(_check(
+        "recursos", "Recursos disponibles",
+        bool(materials),
+        f"Materiales declarados: {', '.join(materials[:6])}."
+        if materials else "No se declaran materiales: confirma que el grupo cuenta con lo necesario.",
+        level="warning",
+    ))
+
     has_example = any(
         "ejemplo" in str(item.get("descripcion", "")).lower() for item in sequence
     )
@@ -152,9 +197,33 @@ def verify_draft(
     blocking = [c for c in checks if c["status"] == "block"]
     warnings = [c for c in checks if c["status"] == "warning"]
     ready = not blocking
+    generation = (content.get("generation") or {}).get("mode") or ""
+    no_ai = generation.startswith("fallback")
+    contrasted = bool(source_refs)
+    if blocking:
+        overall, overall_label = "bloqueado", "Con bloqueos"
+        overall_detail = f"{len(blocking)} punto(s) por corregir antes de guardar."
+    elif not contrasted:
+        # Estructura completa, pero nada vigente contra qué contrastarla: no es "Cumple".
+        overall, overall_label = "pendiente_contrastar", "Pendiente de contrastar"
+        overall_detail = (
+            "El borrador tiene la estructura completa, pero no hay fuentes "
+            "institucionales vigentes (malla, SIE o PEI) para contrastarlo. "
+            "Revísalo tú antes de usarlo."
+        )
+        if no_ai:
+            overall_detail += " Se armó sin IA, solo con tus datos."
+    else:
+        overall, overall_label = "cumple", "Cumple"
+        overall_detail = "Sin bloqueos; contrastado con las fuentes vigentes indicadas."
     result = {
         "ready": ready,
-        "checked_at": __import__("datetime").datetime.utcnow().isoformat(),
+        "overall": overall,
+        "overall_label": overall_label,
+        "overall_detail": overall_detail,
+        "contrasted_with_sources": contrasted,
+        "overall_status": "block" if blocking else ("ok" if contrasted else "warning"),
+        "checked_at": datetime.now(timezone.utc).isoformat(),
         "checks": checks,
         "blocking": blocking,
         "warnings": warnings,

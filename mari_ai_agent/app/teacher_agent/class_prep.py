@@ -10,15 +10,28 @@ import json
 import logging
 import os
 import re
-import unicodedata
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.copilot import repo as copilot_repo
+from app.teacher_agent import context as ta_ctx
+from app.teacher_agent.service import resolve_sie_policy
 
 logger = logging.getLogger(__name__)
+
+_OPENAI_CLIENTS: Dict[str, Any] = {}
+
+
+def _openai_client(api_key: str):
+    client = _OPENAI_CLIENTS.get(api_key)
+    if client is None:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key)
+        _OPENAI_CLIENTS[api_key] = client
+    return client
 
 PURPOSE_LABELS = {
     "comprender": "Comprender y explicar el tema con palabras propias",
@@ -41,19 +54,12 @@ INSTRUMENT_LABELS = {
 }
 
 
-def _fold(value: Any) -> str:
-    text_value = str(value or "").strip().lower()
-    text_value = unicodedata.normalize("NFKD", text_value)
-    text_value = "".join(c for c in text_value if not unicodedata.combining(c))
-    return re.sub(r"\s+", " ", text_value)
-
-
 def _tokens(value: Any) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9]{2,}", _fold(value))}
+    return {t for t in re.findall(r"[a-z0-9]{2,}", ta_ctx.fold(value))}
 
 
 def _match_score(haystack: str, needle: str) -> int:
-    h, n = _fold(haystack), _fold(needle)
+    h, n = ta_ctx.fold(haystack), ta_ctx.fold(needle)
     if not n or not h:
         return 0
     if n == h:
@@ -169,6 +175,7 @@ def _performance_snapshot(
     period_id: Optional[int],
     asignatura: str,
     ga_ids: List[int],
+    threshold: float = 3.0,
 ) -> Dict[str, Any]:
     notes = copilot_repo.notes_for_teacher(db, iddocente, period_id=period_id)
     if not notes and period_id is not None:
@@ -186,7 +193,7 @@ def _performance_snapshot(
     if not filtered and notes and asignatura:
         filtered = notes
     values = [float(n["nota"]) for n in filtered if n.get("nota") is not None]
-    low = [n for n in filtered if n.get("nota") is not None and float(n["nota"]) < 3.0]
+    low = [n for n in filtered if n.get("nota") is not None and float(n["nota"]) < threshold]
     activities = {}
     for note in filtered:
         act = str(note.get("actividad") or "").strip()
@@ -195,7 +202,7 @@ def _performance_snapshot(
         bucket = activities.setdefault(act, {"count": 0, "low": 0, "sum": 0.0})
         bucket["count"] += 1
         bucket["sum"] += float(note["nota"])
-        if float(note["nota"]) < 3.0:
+        if float(note["nota"]) < threshold:
             bucket["low"] += 1
     top_activities = sorted(
         (
@@ -282,6 +289,7 @@ def build_class_evidence_pack(
         period_id=period_id,
         asignatura=resolved_area,
         ga_ids=ga_ids,
+        threshold=float(resolve_sie_policy(db, institution_id)["threshold"]),
     )
 
     cov = None
@@ -413,6 +421,29 @@ def build_class_evidence_pack(
         ],
         "sources": sources,
         "limits": limits,
+    }
+
+
+def data_summary(sources: Any) -> Dict[str, Any]:
+    """Qué datos académicos respaldan el borrador (logros, evidencias o NOTAS).
+
+    Las notas del período son datos reales: el pie ya no debe decir que no hay
+    datos cuando solo faltan logros/evidencias.
+    """
+    kinds = sorted({
+        str(s.get("type")) for s in (sources or [])
+        if isinstance(s, dict) and s.get("type") in {"logros", "evidencias", "desempeno"}
+    })
+    has = bool(kinds)
+    return {
+        "has_academic_data": has,
+        "kinds": kinds,
+        "note": (
+            "Se usaron datos académicos de tu institución (" + ", ".join(kinds) + "). "
+            "Las limitaciones indicadas pueden afectar la completitud; revisa y adapta."
+            if has else
+            "No encontré logros, evidencias ni notas para esta clase. Revisa y adapta."
+        ),
     }
 
 
@@ -738,10 +769,6 @@ def _openai_sequence(pack: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     api_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
     if not api_key:
         return None
-    try:
-        from openai import OpenAI
-    except Exception:
-        return None
 
     resolved = pack["resolved"]
     prefs = pack["preferences"]
@@ -813,7 +840,7 @@ def _openai_sequence(pack: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "6) student_version.activities debe repetir los enunciados de los problemas."
     )
     try:
-        client = OpenAI(api_key=api_key)
+        client = _openai_client(api_key)
         response = client.chat.completions.create(
             model=os.environ.get("TEACHER_AGENT_MODEL") or "gpt-4o-mini",
             temperature=0.35,
@@ -1031,11 +1058,6 @@ def revise_sequence_content(
     if not api_key:
         return _fallback_revise(content, kind=kind, payload=payload)
 
-    try:
-        from openai import OpenAI
-    except Exception:
-        return _fallback_revise(content, kind=kind, payload=payload)
-
     current = {
         "title": content.get("title"),
         "purpose": content.get("purpose"),
@@ -1071,7 +1093,7 @@ def revise_sequence_content(
         "student_version {title, purpose, instructions, activities}."
     )
     try:
-        client = OpenAI(api_key=api_key)
+        client = _openai_client(api_key)
         response = client.chat.completions.create(
             model=os.environ.get("TEACHER_AGENT_MODEL") or "gpt-4o-mini",
             temperature=0.35,

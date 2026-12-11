@@ -1,8 +1,7 @@
 """Tests de integración del agente docente nuevo (/api/v1/teacher-agent)."""
 from __future__ import annotations
 
-TEACHER = 37
-USER = str(TEACHER)
+from tests.teacher_agent._teacher import TEACHER, USER
 
 
 def _actor(**extra):
@@ -165,8 +164,8 @@ def test_evidence_folder_and_export_without_score(client, db_url, institution):
     invalid = client.patch(
         f"/api/v1/teacher-agent/evidence/{evidence_id}",
         json={
-            **_actor(institution_id=institution), "db_url": db_url,
-            "status": "validada",
+            **_actor(institution_id=institution, user_id="9001", role="coordinacion"),
+            "db_url": db_url, "status": "validada",
         },
     )
     assert invalid.status_code == 400
@@ -174,13 +173,15 @@ def test_evidence_folder_and_export_without_score(client, db_url, institution):
     valid = client.patch(
         f"/api/v1/teacher-agent/evidence/{evidence_id}",
         json={
-            **_actor(institution_id=institution), "db_url": db_url,
+            **_actor(institution_id=institution, user_id="9001", role="coordinacion"),
+            "db_url": db_url,
             "status": "validada", "observations": "Cumple el criterio",
             "reviewer": "docente",
         },
     )
     assert valid.status_code == 200
     assert valid.json()["status"] == "validada"
+    assert valid.json()["reviewed_at"]
 
     export = client.get(
         "/api/v1/teacher-agent/evidence/export",
@@ -239,6 +240,7 @@ def test_poa_action_and_delivery_requires_verification(client, db_url, instituti
         },
     )
     assert created.status_code == 200, created.text
+    assert "result" in created.json()
     poa_id = created.json()["id"]
 
     action = client.post(
@@ -250,6 +252,14 @@ def test_poa_action_and_delivery_requires_verification(client, db_url, instituti
     )
     assert action.status_code == 200
     assert action.json()["result"]["sections"]
+
+    listed = client.get(
+        "/api/v1/teacher-agent/poa",
+        params={"iddocente": TEACHER, "db_url": db_url, "user_id": USER,
+                "institution_id": institution},
+    ).json()["items"]
+    stored = next(item for item in listed if item["id"] == poa_id)
+    assert stored["result"]["sections"]
 
 
 def test_session_crud(client, db_url, institution):

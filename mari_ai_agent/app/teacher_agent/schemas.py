@@ -41,6 +41,7 @@ class GuidedStartRequest(ActorFields):
 
 
 class GuidedAnswerRequest(ActorFields):
+    step: Optional[int] = None  # paso que el docente está respondiendo (anti doble clic)
     answer: str = ""
     option_id: Optional[str] = None
     note: Optional[str] = None
@@ -75,6 +76,7 @@ class EvidenceCreate(ActorFields):
     evidence_date: Optional[date] = None
     cut: Optional[str] = None
     plan_id: Optional[int] = None
+    idempotency_key: Optional[str] = None
 
 
 class EvidenceUpdate(ActorFields):
@@ -98,6 +100,7 @@ class AppointmentCreate(ActorFields):
     duration_min: int = 20
     channel: str = "correo"
     guardian_authorized: bool = False
+    idempotency_key: Optional[str] = None
 
 
 class AppointmentConfirm(ActorFields):
@@ -118,6 +121,7 @@ class AgreementCreate(ActorFields):
     commitments: List[Dict[str, Any]] = Field(default_factory=list)
     responsible: Optional[str] = None
     review_date: Optional[date] = None
+    idempotency_key: Optional[str] = None
 
 
 class AgreementVerify(ActorFields):
@@ -132,6 +136,7 @@ class PoaTaskCreate(ActorFields):
     steps: List[Dict[str, Any]] = Field(default_factory=list)
     responsible: Optional[str] = None
     due_date: Optional[date] = None
+    idempotency_key: Optional[str] = None
 
 
 class PoaActionRequest(ActorFields):
@@ -165,6 +170,7 @@ class PlanCreate(ActorFields):
     review_date: Optional[date] = None
     expected_evidence: str = ""
     source: Dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: Optional[str] = None
 
 
 class PlanPrepare(ActorFields):
@@ -175,6 +181,7 @@ class PlanPrepare(ActorFields):
     period_id: Optional[int] = None
     focus_activity_id: Optional[int] = None
     evaluation_example: Optional[str] = None
+    idempotency_key: Optional[str] = None
 
 
 class PlanReview(ActorFields):
@@ -189,10 +196,32 @@ class PlanShare(ActorFields):
     approve: bool = False
 
 
+class AdjustRequest(ActorFields):
+    adjustment: str
+    idempotency_key: Optional[str] = None
+
+
+class EvidenceLink(ActorFields):
+    iddocente: int
+    support_type: str
+    competence: Optional[str] = None
+    contribution: str = ""
+    criterion: str = ""
+    description: str = ""
+    source_activity: Optional[str] = None
+    file_ref: Optional[str] = None
+    observed_result: Optional[str] = None
+    evidence_id: Optional[int] = None
+    draft_id: Optional[int] = None
+    competency_type: str = "funcional"
+    idempotency_key: Optional[str] = None
+
+
 class ChatRequest(ActorFields):
     iddocente: int
     db_url: str
     message: str
+    view: Optional[str] = None
     conversation_id: Optional[str] = None
     conversation_history: List[Dict[str, str]] = Field(default_factory=list)
     period_id: Optional[int] = None
